@@ -1,0 +1,471 @@
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from app.config import Settings
+from app.models.schemas import Category, Finding, Severity, Source
+from app.services.context_builder import build_pr_context
+from app.services.diff_parser import parse_diff
+from app.services.llm_reviewer import (
+    BUG_PASS,
+    SECURITY_PASS,
+    TEST_PASS,
+    LLMReviewer,
+    PassTelemetry,
+    ReviewTelemetry,
+    _compress_ranges,
+    build_system_prompt,
+    build_user_prompt,
+    merge_telemetry,
+    parse_llm_output,
+    review_pr,
+)
+
+SOURCE = '''\
+import subprocess
+
+
+def login(user, cmd):
+    """Log a user in."""
+    subprocess.call(cmd, shell=True)
+    return user.name
+'''
+
+DIFF = "diff --git a/app/services/auth.py b/app/services/auth.py\nnew file mode 100644\n"
+DIFF += "--- /dev/null\n+++ b/app/services/auth.py\n@@ -0,0 +1,7 @@\n"
+DIFF += "".join(f"+{line}\n" for line in SOURCE.splitlines())
+
+PATH = "app/services/auth.py"
+
+
+# ----------------------------------------------------------------- fakes
+
+
+def _response(content: str | None, prompt_tokens: int = 100, completion_tokens: int = 20) -> Any:
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        usage=SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
+    )
+
+
+Handler = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+
+class FakeCompletions:
+    def __init__(self, handler: Handler) -> None:
+        self.handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    async def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return await self.handler(pass_name(kwargs), kwargs)
+
+
+class FakeClient:
+    def __init__(self, handler: Handler) -> None:
+        self.completions = FakeCompletions(handler)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+    def calls_for(self, name: str) -> list[dict[str, Any]]:
+        return [c for c in self.completions.calls if pass_name(c) == name]
+
+
+def pass_name(kwargs: dict[str, Any]) -> str:
+    system = kwargs["messages"][0]["content"]
+    for spec in (BUG_PASS, SECURITY_PASS, TEST_PASS):
+        if f"This is the {spec.name} review pass" in system:
+            return spec.name
+    raise AssertionError("unknown pass")
+
+
+def finding_json(**overrides: Any) -> dict[str, Any]:
+    base = {
+        "file_path": PATH,
+        "line_start": 7,
+        "line_end": 7,
+        "category": "bug",
+        "severity": "high",
+        "confidence": 0.9,
+        "title": "Possible None dereference",
+        "explanation": "user may be None.",
+        "suggested_fix": "Guard against None.",
+        "source": "llm",
+    }
+    return base | overrides
+
+
+def payload(*findings: dict[str, Any]) -> str:
+    return json.dumps({"findings": list(findings)})
+
+
+def static_finding(line: int, **overrides: Any) -> Finding:
+    data: dict[str, Any] = {
+        "file_path": PATH,
+        "line_start": line,
+        "line_end": line,
+        "category": Category.SECURITY,
+        "severity": Severity.HIGH,
+        "confidence": 1.0,
+        "title": "[bandit B602] shell=True",
+        "explanation": "subprocess call with shell=True.",
+        "suggested_fix": "See bandit docs.",
+        "source": Source.STATIC,
+    }
+    return Finding(**(data | overrides))
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(_env_file=None, llm_model="test-model", llm_api_key="k")
+
+
+@pytest.fixture
+def parsed():
+    return parse_diff(DIFF)
+
+
+@pytest.fixture
+def ctx(parsed):
+    return build_pr_context(parsed, {PATH: SOURCE})
+
+
+def empty_handler() -> Handler:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        return _response(payload())
+
+    return handler
+
+
+# ------------------------------------------------------------ fan-out/in
+
+
+async def test_passes_run_in_parallel(settings, parsed, ctx) -> None:
+    started: list[str] = []
+    all_started = asyncio.Event()
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        started.append(name)
+        if len(started) == 3:
+            all_started.set()
+        # Deadlocks (-> TimeoutError) unless all three passes are in flight at once.
+        await asyncio.wait_for(all_started.wait(), timeout=2)
+        return _response(payload())
+
+    client = FakeClient(handler)
+    result = await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+
+    assert sorted(started) == ["bug", "security", "test"]
+    assert result.telemetry.errors == {}
+    assert sorted(p.name for p in result.telemetry.passes) == ["bug", "security", "test"]
+    assert result.all_findings == []
+
+
+async def test_fan_in_routes_and_merges_findings(settings, parsed, ctx) -> None:
+    responses = {
+        "bug": payload(finding_json(line_start=7, line_end=7)),
+        "security": payload(
+            finding_json(
+                line_start=6,
+                line_end=6,
+                category="security",
+                severity="critical",
+                confidence=0.85,
+                title="Command injection via shell=True",
+                explanation="cmd is user controlled.",
+                suggested_fix="subprocess.call([...], shell=False)",
+            ),
+            finding_json(line_start=99, line_end=99, category="security"),  # not in diff
+        ),
+        "test": payload(
+            finding_json(
+                line_start=4,
+                line_end=7,
+                category="missing_test",
+                severity="medium",
+                confidence=0.7,
+                title="login() has no tests",
+                suggested_fix="def test_login_returns_name():\n    ...",
+            ),
+            finding_json(line_start=5, category="missing_test", confidence=0.4),  # too unsure
+        ),
+    }
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        return _response(responses[name])
+
+    result = await LLMReviewer(client=FakeClient(handler), settings=settings).review(
+        parsed, ctx, static_findings=[static_finding(6)]
+    )
+
+    assert [f.line_start for f in result.bug_findings] == [7]
+    assert [f.line_start for f in result.security_findings] == [6, 99]
+    assert len(result.test_findings) == 2
+    assert all(
+        f.source is Source.LLM
+        for f in [*result.bug_findings, *result.security_findings, *result.test_findings]
+    )
+
+    final = {(f.line_start, f.category): f for f in result.all_findings}
+    assert set(final) == {
+        (6, Category.SECURITY),
+        (7, Category.BUG),
+        (4, Category.MISSING_TEST),
+    }
+    hybrid = final[(6, Category.SECURITY)]
+    assert hybrid.source is Source.HYBRID
+    assert hybrid.severity is Severity.CRITICAL
+    assert hybrid.confidence == 1.0
+    assert "Corroborated by static analysis" in hybrid.explanation
+    assert hybrid.suggested_fix == "subprocess.call([...], shell=False)"
+    # Sorted: critical first.
+    assert result.all_findings[0] is hybrid or result.all_findings[0] == hybrid
+    assert result.telemetry.get_pass("security").findings == 2
+
+
+async def test_static_findings_survive_when_llm_finds_nothing(settings, parsed, ctx) -> None:
+    result = await LLMReviewer(client=FakeClient(empty_handler()), settings=settings).review(
+        parsed, ctx, static_findings=[static_finding(6)]
+    )
+    assert [(f.line_start, f.source) for f in result.all_findings] == [(6, Source.STATIC)]
+
+
+async def test_findings_capped_at_max_per_pr(parsed, ctx) -> None:
+    settings = Settings(_env_file=None, llm_model="m", max_findings_per_pr=2)
+    many = [
+        finding_json(line_start=n, line_end=n, category=cat, confidence=0.7 + n / 100)
+        for n, cat in [(1, "bug"), (3, "maintainability"), (5, "bug"), (7, "maintainability")]
+    ]
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        return _response(payload(*many) if name == "bug" else payload())
+
+    result = await LLMReviewer(client=FakeClient(handler), settings=settings).review(parsed, ctx)
+    assert [f.line_start for f in result.all_findings] == [7, 5]
+
+
+# --------------------------------------------------- validation and retries
+
+
+async def test_malformed_json_is_retried_then_succeeds(settings, parsed, ctx) -> None:
+    attempts: dict[str, int] = {}
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        attempts[name] = attempts.get(name, 0) + 1
+        if name == "bug" and attempts[name] == 1:
+            return _response("Sure! Here are the findings: {not json", 100, 20)
+        return _response(payload(finding_json()) if name == "bug" else payload(), 100, 20)
+
+    client = FakeClient(handler)
+    result = await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+
+    bug = result.telemetry.get_pass("bug")
+    assert bug.attempts == 2 and bug.error is None
+    assert (bug.input_tokens, bug.output_tokens) == (200, 40)
+    assert [f.line_start for f in result.bug_findings] == [7]
+
+    retry_messages = client.calls_for("bug")[1]["messages"]
+    assert retry_messages[-2] == {
+        "role": "assistant",
+        "content": "Sure! Here are the findings: {not json",
+    }
+    assert "rejected by strict schema validation" in retry_messages[-1]["content"]
+
+
+async def test_persistently_invalid_output_falls_back_to_empty(settings, parsed, ctx) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "security":
+            return _response(payload(finding_json(unexpected="extra key")))
+        return _response(payload(finding_json()) if name == "bug" else payload())
+
+    result = await LLMReviewer(client=FakeClient(handler), settings=settings, max_retries=2).review(
+        parsed, ctx
+    )
+
+    sec = result.telemetry.get_pass("security")
+    assert sec.attempts == 3
+    assert sec.error is not None and sec.error.startswith("ValidationError")
+    assert "unexpected" in sec.error
+    assert result.security_findings == []
+    # Other passes are unaffected.
+    assert [f.line_start for f in result.bug_findings] == [7]
+    assert result.telemetry.errors == {"security": sec.error}
+
+
+async def test_client_exception_is_recorded_not_raised(settings, parsed, ctx) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "test":
+            raise ConnectionError("provider unreachable")
+        return _response(payload())
+
+    result = await LLMReviewer(client=FakeClient(handler), settings=settings).review(parsed, ctx)
+    assert result.telemetry.errors == {"test": "ConnectionError: provider unreachable"}
+    assert result.telemetry.get_pass("test").latency_ms >= 0
+
+
+async def test_model_claimed_source_is_normalised_to_llm(settings, parsed, ctx) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        return _response(payload(finding_json(source="static")) if name == "bug" else payload())
+
+    result = await LLMReviewer(client=FakeClient(handler), settings=settings).review(parsed, ctx)
+    assert result.bug_findings[0].source is Source.LLM
+
+
+def test_parse_llm_output_accepts_valid_and_fenced_json() -> None:
+    raw = payload(finding_json(confidence=1))  # JSON int is fine for a float field
+    assert parse_llm_output(raw).findings[0].line_start == 7
+    fenced = f"```json\n{raw}\n```"
+    assert parse_llm_output(fenced).findings[0].category is Category.BUG
+    assert parse_llm_output('{"findings": []}').findings == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        payload(finding_json(line_start="7")),  # strict: no str -> int coercion
+        payload(finding_json(severity="urgent")),  # not an enum value
+        payload(finding_json(confidence=1.5)),  # out of range
+        payload(finding_json(line_start=9, line_end=8)),  # inverted range
+        payload(finding_json(extra="nope")),  # extra="forbid"
+        json.dumps({"findings": [], "summary": "x"}),
+        json.dumps([finding_json()]),  # bare list, not the wrapper object
+        "Here you go: " + payload(),  # prose around JSON
+    ],
+)
+def test_parse_llm_output_is_strict(content: str) -> None:
+    with pytest.raises(ValidationError):
+        parse_llm_output(content)
+
+
+@pytest.mark.parametrize("content", [None, "", "   "])
+def test_parse_llm_output_rejects_empty(content: str | None) -> None:
+    with pytest.raises(ValueError):
+        parse_llm_output(content)
+
+
+# ---------------------------------------------------------------- telemetry
+
+
+async def test_telemetry_aggregates_tokens_and_model(settings, parsed, ctx) -> None:
+    tokens = {"bug": (300, 50), "security": (200, 25), "test": (100, 5)}
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        return _response(payload(), *tokens[name])
+
+    result = await LLMReviewer(client=FakeClient(handler), settings=settings).review(parsed, ctx)
+    t = result.telemetry
+    assert t.model == "test-model"
+    assert (t.input_tokens, t.output_tokens) == (600, 80)
+    for name, (inp, out) in tokens.items():
+        p = t.get_pass(name)
+        assert (p.input_tokens, p.output_tokens, p.attempts) == (inp, out, 1)
+        assert p.latency_ms >= 0
+    dumped = t.model_dump()
+    assert dumped["input_tokens"] == 600 and dumped["errors"] == {}
+
+
+def test_merge_telemetry_reducer() -> None:
+    a = ReviewTelemetry(model="m", passes=[PassTelemetry(name="bug", input_tokens=5)])
+    b = ReviewTelemetry(passes=[PassTelemetry(name="test", output_tokens=7, error="boom")])
+    merged = merge_telemetry(a, b)
+    assert merged.model == "m"
+    assert [p.name for p in merged.passes] == ["bug", "test"]
+    assert (merged.input_tokens, merged.output_tokens) == (5, 7)
+    assert merged.errors == {"test": "boom"}
+    assert merge_telemetry(None, b) is b
+    assert merge_telemetry(a, None) is a
+
+
+def test_usage_missing_counts_as_zero() -> None:
+    from app.services.llm_reviewer import _usage
+
+    assert _usage(SimpleNamespace(usage=None)) == (0, 0)
+
+
+# ---------------------------------------------------------------- prompts
+
+
+def test_user_prompt_has_numbered_hunks_valid_lines_and_ast_context(parsed, ctx) -> None:
+    prompt = build_user_prompt(BUG_PASS, parsed, ctx)
+    assert f"### File: {PATH} (added, python)" in prompt
+    assert "Valid lines: L1-L7" in prompt
+    assert "L6: +     subprocess.call(cmd, shell=True)" in prompt
+    assert "Enclosing scopes:" in prompt
+    assert "function `login` (L4-L7): def login(user, cmd):" in prompt
+    assert 'docstring: "Log a user in."' in prompt
+    assert "COVERAGE" not in prompt
+
+
+def test_test_pass_prompt_includes_coverage(parsed, ctx) -> None:
+    prompt = build_user_prompt(TEST_PASS, parsed, ctx)
+    assert f"Untested source files: {PATH}" in prompt
+    assert "Coverage: UNTESTED" in prompt
+
+
+def test_prompt_falls_back_to_line_window_without_source(parsed) -> None:
+    prompt = build_user_prompt(SECURITY_PASS, parsed, build_pr_context(parsed))
+    assert "Surrounding lines (new file):" in prompt
+
+
+def test_prompt_respects_char_budget(parsed, ctx) -> None:
+    diff = DIFF + DIFF.replace(PATH, "app/services/other.py")
+    two = parse_diff(diff)
+    prompt = build_user_prompt(BUG_PASS, two, build_pr_context(two), char_budget=200)
+    assert "app/services/other.py" not in prompt
+    assert "1 more file(s) omitted" in prompt
+
+
+def test_system_prompt_demands_grounding_and_schema() -> None:
+    system = build_system_prompt(SECURITY_PASS)
+    assert "This is the security review pass" in system
+    assert "Only comment on lines shown as `L<num>`" in system
+    assert '"additionalProperties":false' in system
+    assert "path traversal" in system
+    assert "pytest" in build_system_prompt(TEST_PASS)
+
+
+def test_compress_ranges() -> None:
+    assert _compress_ranges({1, 2, 3, 7, 9, 10}) == "L1-L3, L7, L9-L10"
+    assert _compress_ranges(set()) == "(none)"
+
+
+async def test_requests_use_configured_model_and_json_mode(settings, parsed, ctx) -> None:
+    client = FakeClient(empty_handler())
+    await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+    assert len(client.completions.calls) == 3
+    for call in client.completions.calls:
+        assert call["model"] == "test-model"
+        assert call["response_format"] == {"type": "json_object"}
+        assert call["temperature"] == 0.0
+
+
+# ---------------------------------------------------------- configuration
+
+
+async def test_missing_model_skips_calls_and_reports_error(parsed, ctx) -> None:
+    client = FakeClient(empty_handler())
+    reviewer = LLMReviewer(client=client, settings=Settings(_env_file=None, llm_model=""))
+    result = await reviewer.review(parsed, ctx)
+    assert client.completions.calls == []
+    assert set(result.telemetry.errors) == {"bug", "security", "test"}
+
+
+async def test_empty_diff_makes_no_calls(settings) -> None:
+    client = FakeClient(empty_handler())
+    empty = parse_diff("")
+    result = await review_pr(empty, build_pr_context(empty), client=client, settings=settings)
+    assert client.completions.calls == []
+    assert result.all_findings == [] and result.telemetry.errors == {}
+
+
+def test_default_client_built_from_settings() -> None:
+    settings = Settings(
+        _env_file=None, llm_base_url="http://localhost:11434/v1", llm_model="llama3"
+    )
+    client = LLMReviewer(settings=settings).client
+    assert str(client.base_url).startswith("http://localhost:11434/v1")
+    assert client.api_key == "not-needed"
