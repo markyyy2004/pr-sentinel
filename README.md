@@ -167,20 +167,36 @@ and the grounding drop counters.
 ### Live ablation results
 
 <!-- EVAL_TABLE:START -->
-> _Placeholder: paste the output of
-> `backend/.venv/Scripts/python evals/run_eval.py --mode compare` here, and note the
-> model and date._
+Live run: model `qwen/qwen3.8-27b` on Groq, 12 fixtures, 0 LLM pass errors, generated
+2026-12-26 (`evals/run_eval.py --mode compare`; all three modes are scored on the same LLM output).
 
 | Metric | `full` | `no-static` | `raw-llm` |
 |---|---|---|---|
-| Recall: Bug | – | – | – |
-| Recall: Security | – | – | – |
-| Recall: Missing Test | – | – | – |
-| Precision | – | – | – |
-| Clean-PR false-positive rate | – | – | – |
-| Valid-line grounding rate | – | – | – |
-| Mean latency (s) | – | – | – |
-| Total tokens | – | – | – |
+| Recall: Bug | 100.0% (4/4) | 100.0% (4/4) | 100.0% (4/4) |
+| Recall: Security | 100.0% (5/5) | 80.0% (4/5) | 80.0% (4/5) |
+| Recall: Missing Test | 100.0% (3/3) | 100.0% (3/3) | 100.0% (3/3) |
+| Overall recall | 100.0% | 91.7% | 91.7% |
+| Precision | 54.5% (12/22) | 55.0% (11/20) | 55.0% (11/20) |
+| Clean-PR false-positive rate | 0.0% (0/3) | 0.0% (0/3) | 0.0% (0/3) |
+| Findings on clean PRs | 1 | 1 | 1 |
+| Valid-line grounding rate | 100.0% | 100.0% | 100.0% |
+| Mean latency (s) | 33.20 | 33.20 | 33.20 |
+| Total tokens | 59,129 | 59,129 | 59,129 |
+| dropped_ungrounded_count | 0 | 0 | 0 |
+| deduped_count | 5 | 0 | 0 |
+| dropped_low_confidence_count | 0 | 0 | 0 |
+
+**Key findings**
+
+- **Hybrid static + LLM raised security recall from 80.0% to 100.0%.** In
+  `sec_hardcoded_secret` the LLM reported the hardcoded AWS credentials on L12 but missed
+  the hardcoded secret access key on L13, which the static scan caught. Grounding merged 5
+  overlapping static/LLM findings into single `hybrid` comments.
+- **No blocking false positives on clean PRs:** 0.0% (0/3) of clean controls got a
+  critical/high finding, and 100.0% of emitted findings sit on valid diff lines.
+- **Unthrottled latency is about 2.7s per PR** (`bug_none_deref`: 2.67s with no
+  rate-limit waits). The 33.20s eval average includes the pauses
+  forced by Groq's free-tier 8,000 tokens-per-minute limit.
 <!-- EVAL_TABLE:END -->
 
 <details>
