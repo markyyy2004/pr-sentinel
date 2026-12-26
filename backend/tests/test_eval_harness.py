@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -252,3 +253,163 @@ def test_cli_dry_run_writes_report_and_scorecard(
 def test_cli_rejects_unknown_fixture(tmp_path: Path) -> None:
     code = run_eval.main(["--dry-run", "--only", "nope", "--output", str(tmp_path / "r.json")])
     assert code == 2
+
+
+def test_cli_prints_per_fixture_progress_to_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "report.json"
+    ids = ["bug_none_deref", "clean_slugify"]
+    assert run_eval.main(["--mode", "full", "--dry-run", "--only", *ids, "--output", str(out)]) == 0
+    captured = capsys.readouterr()
+    lines = captured.err.strip().splitlines()
+    assert len(lines) == 2
+    assert re.fullmatch(r"\[1/2\] bug_none_deref \(\d+\.\ds, [\d,]+ tok\)", lines[0])
+    assert lines[1].startswith("[2/2] clean_slugify (")
+    assert "[1/2]" not in captured.out  # stdout stays a clean Markdown report
+
+
+# ---------------------------------------------------- paired ablation + cache
+
+
+class CountingFactory:
+    """Per-fixture mock clients that record how often each fixture hits the LLM."""
+
+    def __init__(self, fail_on: str | None = None) -> None:
+        self.mocks = run_eval.load_mock_responses()
+        self.fail_on = fail_on
+        self.clients: dict[str, list[Any]] = {}
+
+    def __call__(self, spec: Any) -> Any:
+        if spec.id == self.fail_on:
+            raise KeyboardInterrupt  # simulate Ctrl-C mid-run
+        client = run_eval.MockLLMClient(self.mocks.get(spec.id, {}))
+        self.clients.setdefault(spec.id, []).append(client)
+        return client
+
+    def calls(self, fixture_id: str) -> int:
+        return sum(len(c.calls) for c in self.clients.get(fixture_id, []))
+
+
+def _live_eval(factory: Any, cache: Path | None, **kw: Any) -> Any:
+    """A "live" (non-dry-run) eval whose client is the mock, so the cache is exercised."""
+    import asyncio
+
+    kw.setdefault("settings", run_eval.dry_run_settings())
+    return asyncio.run(
+        run_eval.run_eval(
+            list(run_eval.MODES), dry_run=False, cache_path=cache, llm_client_factory=factory, **kw
+        )
+    )
+
+
+def _without_latency(report: Any) -> dict[str, Any]:
+    strip = {"fixtures": {"__all__": {"latency_s"}}, "mean_latency_s": True}
+    return {name: m.model_dump(exclude=strip) for name, m in report.modes.items()}
+
+
+def test_compare_runs_llm_once_per_fixture_and_pairs_modes() -> None:
+    import asyncio
+
+    factory = CountingFactory()
+    report = asyncio.run(
+        run_eval.run_eval(list(run_eval.MODES), dry_run=True, llm_client_factory=factory)
+    )
+    assert report.llm_runs == len(FIXTURES) and report.llm_cache_hits == 0
+    for fid in FIXTURE_IDS:
+        assert len(factory.clients[fid]) == 1
+        assert factory.calls(fid) == len(PASSES)  # 3 calls per fixture, not 9
+    # Every mode saw the exact same raw LLM output (and so the same token cost).
+    modes = list(report.modes.values())
+    for i in range(len(FIXTURES)):
+        per_mode = [m.fixtures[i] for m in modes]
+        assert len({(s.input_tokens, s.output_tokens) for s in per_mode}) == 1
+    assert len({m.total_tokens for m in modes}) == 1
+
+
+def test_paired_run_matches_unpaired_scores(dry_report: Any) -> None:
+    """Reusing one LLM run must not change any mode's scores vs. separate runs."""
+    import asyncio
+
+    for mode in run_eval.MODES:
+        alone = asyncio.run(run_eval.run_eval([mode], dry_run=True))
+        assert _without_latency(alone)[mode] == _without_latency(dry_report)[mode]
+
+
+def test_cache_resumes_without_calling_llm(tmp_path: Path) -> None:
+    cache = tmp_path / "cache.json"
+    ids = ["bug_none_deref", "sec_shell_injection", "clean_slugify"]
+    first_factory = CountingFactory()
+    first = _live_eval(first_factory, cache, only=ids)
+    assert first.llm_runs == 3 and first.llm_cache_hits == 0
+    assert set(json.loads(cache.read_text(encoding="utf-8"))["entries"]) == set(ids)
+
+    second_factory = CountingFactory()
+    second = _live_eval(second_factory, cache, only=ids)
+    assert second.llm_runs == 0 and second.llm_cache_hits == 3
+    assert second_factory.clients == {}
+    assert _without_latency(second) == _without_latency(first)
+
+
+def test_interrupted_run_keeps_finished_fixtures(tmp_path: Path) -> None:
+    cache = tmp_path / "cache.json"
+    ids = ["bug_none_deref", "sec_shell_injection", "clean_slugify"]
+    with pytest.raises(KeyboardInterrupt):
+        _live_eval(CountingFactory(fail_on="sec_shell_injection"), cache, only=ids)
+    saved = json.loads(cache.read_text(encoding="utf-8"))["entries"]
+    assert set(saved) == {"bug_none_deref"}  # written as soon as it finished
+
+    factory = CountingFactory()
+    resumed = _live_eval(factory, cache, only=ids)
+    assert resumed.llm_runs == 2 and resumed.llm_cache_hits == 1
+    assert "bug_none_deref" not in factory.clients
+
+
+def test_cache_is_invalidated_by_model_change(tmp_path: Path) -> None:
+    cache = tmp_path / "cache.json"
+    _live_eval(CountingFactory(), cache, only=["clean_slugify"])
+    other = run_eval.Settings(_env_file=None, llm_model="another-model")
+    factory = CountingFactory()
+    report = _live_eval(factory, cache, only=["clean_slugify"], settings=other)
+    assert report.llm_runs == 1 and factory.calls("clean_slugify") == len(PASSES)
+
+
+def test_failed_passes_are_not_cached(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    async def boom(**kwargs: Any) -> Any:
+        raise RuntimeError("provider down")
+
+    def broken(spec: Any) -> Any:
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=boom)))
+
+    cache = tmp_path / "cache.json"
+    report = _live_eval(broken, cache, only=["clean_slugify"])
+    assert report.modes["full"].llm_error_count == len(PASSES)
+    assert not cache.exists()
+
+
+def test_unreadable_cache_is_ignored(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cache = tmp_path / "cache.json"
+    cache.write_text("{not json", encoding="utf-8")
+    report = _live_eval(CountingFactory(), cache, only=["clean_slugify"])
+    assert report.llm_runs == 1
+    assert "ignoring unreadable LLM cache" in capsys.readouterr().err
+    assert "clean_slugify" in json.loads(cache.read_text(encoding="utf-8"))["entries"]
+
+
+def test_dry_run_ignores_cache(tmp_path: Path) -> None:
+    import asyncio
+
+    cache = tmp_path / "cache.json"
+    asyncio.run(run_eval.run_eval(["full"], dry_run=True, only=["clean_slugify"], cache_path=cache))
+    assert not cache.exists()
+
+
+def test_cli_cache_flags() -> None:
+    parser = run_eval.build_parser()
+    assert parser.parse_args([]).cache == run_eval.DEFAULT_CACHE_PATH
+    assert parser.parse_args(["--no-cache"]).no_cache is True
+    assert parser.parse_args(["--cache", "x.json"]).cache == Path("x.json")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--cache", "x.json", "--no-cache"])

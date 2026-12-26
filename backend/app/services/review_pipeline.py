@@ -9,6 +9,10 @@ Static analysis and the LLM passes run concurrently. ``analyze_diff`` is the pur
 (DB-free) part, reused by the Phase 7 ablation benchmark through the
 ``enable_static`` / ``enable_grounding`` flags; ``run_review_pipeline`` adds
 persistence of a ``ReviewRun`` with its ``FindingRecord`` rows.
+
+The LLM prompts never see static findings, so the two stages are independent: the
+ablation benchmark runs the LLM once per fixture (``run_llm_review``) and hands that
+same ``ReviewResult`` to ``analyze_diff(llm_result=...)`` for every configuration.
 """
 
 from __future__ import annotations
@@ -79,9 +83,12 @@ async def analyze_diff(
     enable_static: bool = True,
     enable_grounding: bool = True,
     static_scanner: StaticScanner | None = None,
+    llm_result: ReviewResult | None = None,
 ) -> PipelineOutput:
     """Run every review stage over ``raw_diff`` without touching the database.
 
+    ``llm_result`` short-circuits the LLM stage with a precomputed review of the same
+    diff (no LLM call is made; ``stage_latency_ms`` then has no ``llm`` entry).
     Raises ``DiffParseError`` for a malformed diff.
     """
     settings = settings or get_settings()
@@ -97,8 +104,6 @@ async def analyze_diff(
     ctx = build_pr_context(parsed, source_files)
     stages["context"] = _ms(t)
 
-    reviewer = LLMReviewer(client=llm_client, settings=settings)
-
     async def _static() -> list[Finding]:
         if not enable_static:
             return []
@@ -109,9 +114,11 @@ async def analyze_diff(
             stages["static"] = _ms(t0)
 
     async def _llm() -> ReviewResult:
+        if llm_result is not None:
+            return llm_result
         t0 = time.perf_counter()
         try:
-            return await reviewer.review(parsed, ctx)
+            return await LLMReviewer(client=llm_client, settings=settings).review(parsed, ctx)
         finally:
             stages["llm"] = _ms(t0)
 
@@ -159,6 +166,21 @@ async def analyze_diff(
         verdict=verdict,
         telemetry=telemetry,
     )
+
+
+async def run_llm_review(
+    raw_diff: str,
+    *,
+    source_files: Mapping[str, str] | None = None,
+    settings: Settings | None = None,
+    llm_client: Any | None = None,
+    reviewer: LLMReviewer | None = None,
+) -> ReviewResult:
+    """Only the LLM stage of ``analyze_diff`` (no static scan, no grounding)."""
+    parsed = parse_diff(raw_diff)
+    ctx = build_pr_context(parsed, source_files)
+    reviewer = reviewer or LLMReviewer(client=llm_client, settings=settings or get_settings())
+    return await reviewer.review(parsed, ctx)
 
 
 def _finding_record(f: Finding) -> FindingRecord:

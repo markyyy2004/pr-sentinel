@@ -10,3 +10,7 @@ node_modules/
 
 *.egg-info/
 __pycache__/
+
+# eval harness: raw LLM output cache for resuming live runs
+evals/.llm_cache.json
+evals/.llm_cache.json.tmp

@@ -16,6 +16,7 @@ from app.services.grounding import (
 from app.services.review_pipeline import (
     PipelineTelemetry,
     analyze_diff,
+    run_llm_review,
     run_review_pipeline,
 )
 from tests.fakes import DIFF, MALFORMED_DIFF, PATH, SOURCE, FakeLLMClient, finding_json
@@ -297,6 +298,28 @@ async def test_analyze_diff_grounding_disabled_keeps_ungrounded(settings):
     assert grounded.telemetry.grounding.dropped_low_confidence_count == 1
     assert len(raw.findings) == 2
     assert raw.telemetry.enable_grounding is False
+
+
+async def test_analyze_diff_reuses_precomputed_llm_result(settings):
+    client = FakeLLMClient(
+        {"bug": [finding_json()], "security": [finding_json(line_start=99, line_end=99)]}
+    )
+    llm = await run_llm_review(
+        DIFF, source_files={PATH: SOURCE}, settings=settings, llm_client=client
+    )
+    assert len(client.calls) == 3
+
+    full = await analyze_diff(DIFF, source_files={PATH: SOURCE}, settings=settings, llm_result=llm)
+    raw = await analyze_diff(
+        DIFF, settings=settings, llm_result=llm, enable_static=False, enable_grounding=False
+    )
+    assert len(client.calls) == 3  # neither configuration called the LLM again
+    assert "llm" not in full.telemetry.stage_latency_ms
+    assert full.llm_findings == raw.llm_findings and len(raw.llm_findings) == 2
+    assert full.telemetry.input_tokens == raw.telemetry.input_tokens == 300
+    assert full.static_findings and not raw.static_findings
+    assert len(raw.findings) == 2  # ungrounded L99 kept without grounding
+    assert all(f.line_start != 99 for f in full.findings)
 
 
 async def test_analyze_diff_records_llm_errors(settings):

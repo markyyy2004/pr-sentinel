@@ -98,6 +98,7 @@ export interface PassTelemetry {
   output_tokens: number;
   latency_ms: number;
   attempts: number;
+  rate_limit_retries?: number;
   findings: number;
   error: string | null;
 }

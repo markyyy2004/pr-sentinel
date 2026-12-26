@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,7 @@ from app.services.llm_reviewer import (
     extract_llm_output,
     merge_telemetry,
     parse_llm_output,
+    rate_limit_delay,
     review_pr,
 )
 
@@ -606,3 +608,119 @@ def test_prompts_split_security_from_bugs_and_bound_test_snippets() -> None:
     assert "dedicated security reviewer" in bug
     test = build_system_prompt(TEST_PASS)
     assert "5-12 lines" in test and "valid JSON" in test
+
+
+# ----------------------------------------------------------- rate limits
+
+
+def _rate_limit(message: str = "Rate limit reached", headers: dict[str, str] | None = None) -> Any:
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    body = {"message": message, "type": "tokens", "code": "rate_limit_exceeded"}
+    return openai.RateLimitError(
+        f"Error code: 429 - {message}",
+        response=httpx.Response(429, request=request, headers=headers or {}, json=body),
+        body=body,
+    )
+
+
+class RecordingSleep:
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.delays.append(seconds)
+
+
+GROQ_TPM_MESSAGE = (
+    "Rate limit reached for model `llama-3.3-70b-versatile` on tokens per minute (TPM): "
+    "Limit 8000, Used 7420, Requested 2410. Please try again in 13.65s."
+)
+
+
+def test_rate_limit_delay_prefers_retry_after_header() -> None:
+    exc = _rate_limit(GROQ_TPM_MESSAGE, headers={"retry-after": "3"})
+    assert rate_limit_delay(exc, 0) == pytest.approx(3.5)
+
+
+def test_rate_limit_delay_parses_retry_after_http_date() -> None:
+    from email.utils import format_datetime
+
+    when = datetime.now(UTC) + timedelta(seconds=10)
+    exc = _rate_limit(headers={"retry-after": format_datetime(when, usegmt=True)})
+    assert 8.0 <= rate_limit_delay(exc, 0) <= 10.5
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (GROQ_TPM_MESSAGE, 14.15),
+        ("Please try again in 450ms.", 0.95),
+        ("Please try again in 1m2.5s.", 60.0),  # 62.5s + buffer, capped at 60s
+    ],
+)
+def test_rate_limit_delay_parses_groq_try_again_hint(message: str, expected: float) -> None:
+    assert rate_limit_delay(_rate_limit(message), 0) == pytest.approx(expected)
+
+
+def test_rate_limit_delay_falls_back_to_exponential_backoff() -> None:
+    exc = _rate_limit("slow down")
+    assert [rate_limit_delay(exc, n) for n in range(4)] == [1.5, 2.5, 4.5, 8.5]
+    assert rate_limit_delay(exc, 10) == 60.0
+
+
+async def test_rate_limit_is_retried_after_waiting(settings, parsed, ctx) -> None:
+    failures = {"bug": 2}
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if failures.get(name, 0) > 0:
+            failures[name] -= 1
+            raise _rate_limit(GROQ_TPM_MESSAGE)
+        return _response(payload(finding_json()) if name == "bug" else payload())
+
+    client = FakeClient(handler)
+    sleep = RecordingSleep()
+    reviewer = LLMReviewer(client=client, settings=settings, max_retries=0, sleep_fn=sleep)
+    result = await reviewer.review(parsed, ctx)
+
+    bug = result.telemetry.get_pass("bug")
+    assert bug.error is None and bug.findings == 1
+    assert bug.rate_limit_retries == 2
+    # 429s do not consume the JSON-validation budget (max_retries=0 still succeeded).
+    assert bug.attempts == 1
+    assert len(client.calls_for("bug")) == 3
+    assert sleep.delays == [pytest.approx(14.15)] * 2
+    assert result.telemetry.get_pass("security").rate_limit_retries == 0
+
+
+async def test_rate_limit_exhaustion_records_error(settings, parsed, ctx) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "security":
+            raise _rate_limit("slow down")
+        return _response(payload())
+
+    client = FakeClient(handler)
+    sleep = RecordingSleep()
+    result = await LLMReviewer(client=client, settings=settings, sleep_fn=sleep).review(parsed, ctx)
+
+    sec = result.telemetry.get_pass("security")
+    assert sec.error is not None and sec.error.startswith("RateLimitError")
+    assert sec.rate_limit_retries == 4
+    assert len(client.calls_for("security")) == 5  # first try + 4 retries
+    assert sleep.delays == [1.5, 2.5, 4.5, 8.5]
+    assert result.telemetry.get_pass("bug").error is None
+
+
+async def test_rate_limit_retries_are_configurable(settings, parsed, ctx) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        raise _rate_limit("slow down")
+
+    client = FakeClient(handler)
+    reviewer = LLMReviewer(
+        client=client, settings=settings, rate_limit_retries=0, sleep_fn=RecordingSleep()
+    )
+    result = await reviewer.review(parsed, ctx)
+    assert len(client.completions.calls) == 3
+    assert all(p.error.startswith("RateLimitError") for p in result.telemetry.passes)

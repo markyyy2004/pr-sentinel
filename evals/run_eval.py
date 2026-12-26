@@ -13,6 +13,15 @@ Modes
     raw-llm     ``enable_static=False, enable_grounding=False``
     compare     all three, side by side
 
+Paired ablation: the LLM prompts never see static findings, so the LLM passes run
+**once per fixture** and every mode is scored over that same raw LLM output (3 calls per
+fixture instead of 9). Mode differences then come only from static analysis and
+grounding, never from model non-determinism. Live runs save each fixture's raw LLM
+output to ``--cache`` (default ``evals/.llm_cache.json``) as soon as it finishes, so an
+interrupted run resumes without re-calling the provider; ``--no-cache`` disables it.
+Entries are keyed on the model, endpoint, prompts and fixture contents, and passes
+that errored are never cached.
+
 ``--dry-run`` swaps the LLM for deterministic canned replies from
 ``evals/mock_responses.json`` (static analysis still runs for real), so CI can verify the
 harness and the grounding guarantees with zero API cost. Dry-run numbers measure the
@@ -28,10 +37,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
 import statistics
 import sys
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,12 +59,25 @@ if str(BACKEND_DIR) not in sys.path:
 from app.config import Settings, get_settings  # noqa: E402
 from app.models.schemas import Category, Finding, Severity  # noqa: E402
 from app.services.diff_parser import ParsedDiff  # noqa: E402
-from app.services.llm_reviewer import PASSES  # noqa: E402
-from app.services.review_pipeline import PipelineOutput, analyze_diff  # noqa: E402
+from app.services.llm_reviewer import (  # noqa: E402
+    PASSES,
+    LLMReviewer,
+    PassTelemetry,
+    ReviewResult,
+    ReviewTelemetry,
+    build_system_prompt,
+)
+from app.services.review_pipeline import (  # noqa: E402
+    PipelineOutput,
+    analyze_diff,
+    run_llm_review,
+)
 
 GROUND_TRUTH_PATH = EVALS_DIR / "ground_truth.json"
 MOCK_RESPONSES_PATH = EVALS_DIR / "mock_responses.json"
 DEFAULT_REPORT_PATH = EVALS_DIR / "latest_report.json"
+DEFAULT_CACHE_PATH = EVALS_DIR / ".llm_cache.json"
+CACHE_VERSION = 1
 DRY_RUN_MODEL = "dry-run-mock"
 
 ModeName = Literal["full", "no-static", "raw-llm"]
@@ -267,7 +292,13 @@ class FixtureScore(_Strict):
     findings: list[EmittedFinding]
 
 
-def score_fixture(spec: FixtureSpec, output: PipelineOutput, tolerance: int) -> FixtureScore:
+def score_fixture(
+    spec: FixtureSpec,
+    output: PipelineOutput,
+    tolerance: int,
+    *,
+    latency_ms: float | None = None,
+) -> FixtureScore:
     matches = match_findings(output.findings, spec.expected_findings, tolerance)
     emitted = [
         EmittedFinding(
@@ -308,7 +339,7 @@ def score_fixture(spec: FixtureSpec, output: PipelineOutput, tolerance: int) -> 
         blocking_findings=sum(f.severity in BLOCKING_SEVERITIES for f in output.findings),
         expected_by_category=exp_by_cat,
         matched_by_category=hit_by_cat,
-        latency_s=round(tele.latency_ms / 1000, 4),
+        latency_s=round((tele.latency_ms if latency_ms is None else latency_ms) / 1000, 4),
         input_tokens=tele.input_tokens,
         output_tokens=tele.output_tokens,
         raw_findings=stats.raw_static_count + stats.raw_llm_count,
@@ -401,6 +432,8 @@ class EvalReport(_Strict):
     generated_at: str
     dry_run: bool
     model: str
+    llm_runs: int = 0
+    llm_cache_hits: int = 0
     line_tolerance: int
     min_confidence: float
     max_findings_per_pr: int
@@ -415,27 +448,95 @@ def dry_run_settings() -> Settings:
     return Settings(_env_file=None, llm_model=DRY_RUN_MODEL)  # type: ignore[call-arg]
 
 
-async def evaluate_mode(
-    mode: ModeName,
-    truth: GroundTruth,
-    *,
-    settings: Settings,
-    dry_run: bool,
-    mocks: Mapping[str, Mapping[str, list[dict[str, Any]]]] | None = None,
-    root: Path = EVALS_DIR,
-) -> ModeReport:
-    scores: list[FixtureScore] = []
-    for spec in truth.fixtures:
-        client = MockLLMClient((mocks or {}).get(spec.id, {})) if dry_run else None
-        output = await analyze_diff(
-            spec.load_diff(root),
-            source_files=spec.load_sources(root),
-            settings=settings,
-            llm_client=client,
-            **MODES[mode],
+# -- raw LLM output cache ----------------------------------------------------
+
+
+class CachedLLMReview(_Strict):
+    """One fixture's raw LLM passes, enough to rebuild a ``ReviewResult``."""
+
+    key: str
+    latency_ms: float
+    model: str
+    passes: list[PassTelemetry]
+    bug_findings: list[Finding]
+    security_findings: list[Finding]
+    test_findings: list[Finding]
+
+    @classmethod
+    def from_result(cls, key: str, result: ReviewResult, latency_ms: float) -> CachedLLMReview:
+        return cls(
+            key=key,
+            latency_ms=round(latency_ms, 3),
+            model=result.telemetry.model,
+            passes=result.telemetry.passes,
+            bug_findings=result.bug_findings,
+            security_findings=result.security_findings,
+            test_findings=result.test_findings,
         )
-        scores.append(score_fixture(spec, output, truth.line_tolerance))
-    return aggregate(mode, scores)
+
+    def to_result(self) -> ReviewResult:
+        return ReviewResult(
+            all_findings=[],  # unused: the pipeline grounds the per-pass findings itself
+            bug_findings=self.bug_findings,
+            security_findings=self.security_findings,
+            test_findings=self.test_findings,
+            telemetry=ReviewTelemetry(model=self.model, passes=self.passes),
+        )
+
+
+class LLMCacheFile(_Strict):
+    version: int = CACHE_VERSION
+    entries: dict[str, CachedLLMReview] = Field(default_factory=dict)
+
+
+class LLMCache:
+    """Fixture id -> cached raw LLM output, persisted after every fixture."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.data = LLMCacheFile()
+        if path.exists():
+            try:
+                loaded = LLMCacheFile.model_validate_json(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                print(f"warning: ignoring unreadable LLM cache {path}: {exc}", file=sys.stderr)
+            else:
+                if loaded.version == CACHE_VERSION:
+                    self.data = loaded
+
+    def get(self, fixture_id: str, key: str) -> CachedLLMReview | None:
+        entry = self.data.entries.get(fixture_id)
+        return entry if entry is not None and entry.key == key else None
+
+    def put(self, fixture_id: str, entry: CachedLLMReview) -> None:
+        self.data.entries[fixture_id] = entry
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(self.data.model_dump_json(indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)  # atomic: an interrupt never leaves a torn cache
+
+
+def llm_cache_key(diff: str, sources: Mapping[str, str], settings: Settings) -> str:
+    """Changes whenever anything that shapes the LLM's input changes."""
+    material = {
+        "model": settings.llm_model,
+        "base_url": settings.llm_base_url,
+        "prompts": [build_system_prompt(spec) for spec in PASSES],
+        "diff": diff,
+        "sources": dict(sorted(sources.items())),
+    }
+    blob = json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+# -- evaluation --------------------------------------------------------------
+
+ClientFactory = Callable[[FixtureSpec], Any]
+ProgressFn = Callable[[str], None]
+
+
+def print_progress(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
 
 
 async def run_eval(
@@ -445,7 +546,16 @@ async def run_eval(
     truth: GroundTruth | None = None,
     settings: Settings | None = None,
     only: Sequence[str] | None = None,
+    cache_path: Path | None = None,
+    llm_client_factory: ClientFactory | None = None,
+    progress: ProgressFn | None = None,
+    root: Path = EVALS_DIR,
 ) -> EvalReport:
+    """Score ``modes`` over the fixtures with one (paired) LLM run per fixture.
+
+    ``cache_path`` is ignored in dry-run mode. ``llm_client_factory`` overrides the client
+    used per fixture (dry run: the scripted mock; live: one shared real client).
+    """
     truth = truth or load_ground_truth()
     if only:
         unknown = set(only) - {f.id for f in truth.fixtures}
@@ -453,19 +563,72 @@ async def run_eval(
             raise ValueError(f"unknown fixture id(s): {', '.join(sorted(unknown))}")
         truth = truth.model_copy(update={"fixtures": [f for f in truth.fixtures if f.id in only]})
     settings = settings or (dry_run_settings() if dry_run else get_settings())
-    mocks = load_mock_responses() if dry_run else None
-    reports = {
-        mode: await evaluate_mode(mode, truth, settings=settings, dry_run=dry_run, mocks=mocks)
-        for mode in modes
-    }
+    factory = llm_client_factory
+    if dry_run and factory is None:
+        mocks = load_mock_responses()
+
+        def factory(spec: FixtureSpec) -> Any:
+            return MockLLMClient(mocks.get(spec.id, {}))
+
+    cache = LLMCache(cache_path) if cache_path is not None and not dry_run else None
+    shared_reviewer = None if factory else LLMReviewer(settings=settings)
+
+    scores: dict[ModeName, list[FixtureScore]] = {mode: [] for mode in modes}
+    llm_runs = cache_hits = 0
+    total = len(truth.fixtures)
+    for n, spec in enumerate(truth.fixtures, start=1):
+        diff, sources = spec.load_diff(root), spec.load_sources(root)
+        key = llm_cache_key(diff, sources, settings)
+        cached = cache.get(spec.id, key) if cache else None
+        if cached is None:
+            started = time.perf_counter()
+            result = await run_llm_review(
+                diff,
+                source_files=sources,
+                settings=settings,
+                llm_client=factory(spec) if factory else None,
+                reviewer=shared_reviewer,
+            )
+            llm_ms = (time.perf_counter() - started) * 1000
+            llm_runs += 1
+            if cache and not result.telemetry.errors:
+                cache.put(spec.id, CachedLLMReview.from_result(key, result, llm_ms))
+        else:
+            result, llm_ms = cached.to_result(), cached.latency_ms
+            cache_hits += 1
+
+        if progress:
+            tele = result.telemetry
+            timing = "cached" if cached else f"{llm_ms / 1000:.1f}s"
+            tokens = tele.input_tokens + tele.output_tokens
+            line = f"[{n}/{total}] {spec.id} ({timing}, {tokens:,} tok)"
+            if tele.errors:
+                line += f" errors: {', '.join(sorted(tele.errors))}"
+            progress(line)
+
+        for mode in modes:
+            output = await analyze_diff(
+                diff, source_files=sources, settings=settings, llm_result=result, **MODES[mode]
+            )
+            # Static analysis runs concurrently with the LLM in production, so a mode's
+            # latency is the slower of the two plus the rest of its own pipeline.
+            local_ms = output.telemetry.latency_ms
+            static_ms = output.telemetry.stage_latency_ms.get("static", 0.0)
+            latency_ms = local_ms - static_ms + max(static_ms, llm_ms)
+            scores[mode].append(
+                score_fixture(spec, output, truth.line_tolerance, latency_ms=latency_ms)
+            )
+
     return EvalReport(
         generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
         dry_run=dry_run,
         model=settings.llm_model,
+        llm_runs=llm_runs,
+        llm_cache_hits=cache_hits,
         line_tolerance=truth.line_tolerance,
         min_confidence=settings.min_confidence,
         max_findings_per_pr=settings.max_findings_per_pr,
-        modes=reports,
+        modes={mode: aggregate(mode, scores[mode]) for mode in modes},
     )
 
 
@@ -581,6 +744,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--only", nargs="+", metavar="FIXTURE_ID", help="evaluate only these fixture ids"
     )
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument(
+        "--cache",
+        type=Path,
+        default=DEFAULT_CACHE_PATH,
+        help="raw LLM output cache for resuming live runs "
+        f"(default: {DEFAULT_CACHE_PATH.relative_to(EVALS_DIR.parent)}; ignored with --dry-run)",
+    )
+    cache.add_argument(
+        "--no-cache", action="store_true", help="always call the LLM; read and write no cache"
+    )
     return parser
 
 
@@ -591,7 +765,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("LLM_MODEL is not configured: set it in .env or pass --dry-run.", file=sys.stderr)
         return 2
     try:
-        report = asyncio.run(run_eval(modes, dry_run=args.dry_run, only=args.only))
+        report = asyncio.run(
+            run_eval(
+                modes,
+                dry_run=args.dry_run,
+                only=args.only,
+                cache_path=None if args.no_cache else args.cache,
+                progress=print_progress,
+            )
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

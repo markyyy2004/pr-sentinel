@@ -14,6 +14,10 @@ If the provider itself rejects the request because it could not produce JSON in
 ``json_object`` mode (e.g. Groq's 400 ``json_validate_failed``), the pass retries once
 without ``response_format``; the single JSON object is then extracted from the reply
 and still validated strictly.
+A provider rate limit (HTTP 429, ``openai.RateLimitError``) is retried up to
+``rate_limit_retries`` times on its own budget, waiting for the ``Retry-After`` header,
+else the "try again in X.Xs" hint in Groq's message, else ``2**attempt`` seconds (plus a
+0.5s buffer, capped at 60s).
 ``merge`` applies the grounding rules (diff lines only, static/LLM dedup into
 ``hybrid``, confidence floor, per-PR cap).
 
@@ -23,11 +27,15 @@ The client is injectable, so any object exposing
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -44,6 +52,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_RETRIES = 1
 DEFAULT_PROMPT_CHAR_BUDGET = 60_000
 MIN_MAX_TOKENS = 2048
+DEFAULT_RATE_LIMIT_RETRIES = 4
+RATE_LIMIT_BUFFER_S = 0.5
+RATE_LIMIT_MAX_WAIT_S = 60.0
 _ERROR_MAX_CHARS = 500
 
 
@@ -58,6 +69,7 @@ class PassTelemetry(BaseModel):
     output_tokens: int = 0
     latency_ms: float = 0.0
     attempts: int = 0
+    rate_limit_retries: int = 0
     findings: int = 0
     error: str | None = None
 
@@ -348,6 +360,58 @@ def _is_json_mode_rejection(exc: Exception) -> bool:
     return any(marker in text for marker in _JSON_FAILURE_MARKERS)
 
 
+def _is_rate_limit(exc: Exception) -> bool:
+    """True for a provider 429 (``openai.RateLimitError`` or any error with that status)."""
+    return type(exc).__name__ == "RateLimitError" or getattr(exc, "status_code", None) == 429
+
+
+_TRY_AGAIN = re.compile(r"try again in\s+([0-9.hms]+)", re.IGNORECASE)
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
+_UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+
+
+def _parse_retry_after(value: str) -> float | None:
+    """``Retry-After`` is either delay-seconds or an HTTP date."""
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def _parse_try_again(text: str) -> float | None:
+    """Groq: "Please try again in 7.66s" / "in 1m2.5s" / "in 450ms"."""
+    if not (m := _TRY_AGAIN.search(text)):
+        return None
+    parts = _DURATION_PART.findall(m.group(1))
+    if not parts:
+        return None
+    return sum(float(n) * _UNIT_SECONDS[unit] for n, unit in parts)
+
+
+def rate_limit_delay(exc: Exception, attempt: int) -> float:
+    """Seconds to wait before retry number ``attempt`` (0-based) after a 429."""
+    base: float | None = None
+    response = getattr(exc, "response", None)
+    headers: Mapping[str, str] | None = getattr(response, "headers", None)
+    if headers is not None and (raw := headers.get("retry-after")):
+        base = _parse_retry_after(raw)
+    if base is None:
+        body = getattr(exc, "body", None)
+        text = f"{exc} {json.dumps(body, default=str) if body is not None else ''}"
+        base = _parse_try_again(text)
+    if base is None:
+        base = float(2**attempt)
+    return min(base + RATE_LIMIT_BUFFER_S, RATE_LIMIT_MAX_WAIT_S)
+
+
 def _describe_error(exc: Exception) -> str:
     if isinstance(exc, ValidationError):
         errs = exc.errors(include_url=False)[:5]
@@ -388,6 +452,8 @@ class LLMReviewer:
         temperature: float = 0.0,
         prompt_char_budget: int = DEFAULT_PROMPT_CHAR_BUDGET,
         max_tokens: int | None = None,
+        rate_limit_retries: int = DEFAULT_RATE_LIMIT_RETRIES,
+        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         self.settings = settings or get_settings()
         self.model = model if model is not None else self.settings.llm_model
@@ -397,6 +463,8 @@ class LLMReviewer:
         # Tight output caps truncate the JSON mid-string, which providers report as a JSON
         # generation failure; never go below a generous floor.
         self.max_tokens = None if max_tokens is None else max(MIN_MAX_TOKENS, max_tokens)
+        self.rate_limit_retries = max(0, rate_limit_retries)
+        self.sleep_fn = sleep_fn
         self._client = client
         self.graph = self._build_graph()
 
@@ -479,6 +547,27 @@ class LLMReviewer:
         finally:
             tele.latency_ms = round((time.perf_counter() - started) * 1000, 3)
 
+    async def _create(self, spec: PassSpec, kwargs: dict[str, Any], tele: PassTelemetry) -> Any:
+        """One chat completion, retrying provider rate limits (independent of other budgets)."""
+        attempt = 0
+        while True:
+            try:
+                return await self.client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                if not _is_rate_limit(exc) or attempt >= self.rate_limit_retries:
+                    raise
+                delay = rate_limit_delay(exc, attempt)
+                attempt += 1
+                tele.rate_limit_retries += 1
+                logger.warning(
+                    "llm_reviewer: %s pass rate limited; retry %d/%d in %.1fs",
+                    spec.name,
+                    attempt,
+                    self.rate_limit_retries,
+                    delay,
+                )
+                await self.sleep_fn(delay)
+
     async def _complete(
         self, spec: PassSpec, parsed: ParsedDiff, ctx: PRContext, tele: PassTelemetry
     ) -> LLMReviewOutput | None:
@@ -504,7 +593,7 @@ class LLMReviewer:
             if self.max_tokens is not None:
                 kwargs["max_tokens"] = self.max_tokens
             try:
-                response = await self.client.chat.completions.create(**kwargs)
+                response = await self._create(spec, kwargs, tele)
             except Exception as exc:
                 if json_mode and _is_json_mode_rejection(exc):
                     # One extra attempt without json_object mode; it does not consume the

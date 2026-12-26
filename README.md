@@ -147,6 +147,12 @@ backend/.venv/Scripts/python evals/run_eval.py --mode compare    # full vs no-st
 backend/.venv/Scripts/python evals/run_eval.py --mode compare --dry-run   # mock LLM, $0, used in CI
 ```
 
+The ablation is paired: the LLM prompts never see static findings, so the LLM runs once
+per fixture (3 calls, not 9) and all three modes are scored on that same output. Live
+runs save each fixture's raw LLM output to `evals/.llm_cache.json` (gitignored) as it
+finishes, so an interrupted or rate-limited run resumes where it stopped (`--cache PATH`
+to move it, `--no-cache` to skip it). Progress lines go to stderr.
+
 Each run prints a Markdown scorecard and writes `evals/latest_report.json`, which has
 per-category recall, precision, the clean-PR false-positive rate (share of controls
 with any critical/high finding), valid-line grounding rate, mean latency, token totals,
