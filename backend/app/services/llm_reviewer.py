@@ -10,6 +10,10 @@ Each reviewer node sends the line-numbered hunks (``L42: + code``) plus enclosin
 AST scopes / line windows to an OpenAI-compatible chat endpoint and validates the
 reply with ``LLMReviewOutput.model_validate_json``. Invalid JSON gets one corrective
 retry; after that the pass yields no findings and records the error in telemetry.
+If the provider itself rejects the request because it could not produce JSON in
+``json_object`` mode (e.g. Groq's 400 ``json_validate_failed``), the pass retries once
+without ``response_format``; the single JSON object is then extracted from the reply
+and still validated strictly.
 ``merge`` applies the grounding rules (diff lines only, static/LLM dedup into
 ``hybrid``, confidence floor, per-PR cap).
 
@@ -39,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_RETRIES = 1
 DEFAULT_PROMPT_CHAR_BUDGET = 60_000
+MIN_MAX_TOKENS = 2048
 _ERROR_MAX_CHARS = 500
 
 
@@ -136,7 +141,10 @@ BUG_PASS = PassSpec(
         "correctness bugs only: logic errors, None/null dereferences, off-by-one errors, "
         "wrong conditions or operators, unhandled exceptions and error paths, resource leaks, "
         "race conditions and unsafe shared state in concurrent/async code. "
-        'Use category "bug" (or "maintainability" only for code that is clearly fragile).'
+        'Use category "bug" (or "maintainability" only for code that is clearly fragile). '
+        "Do NOT report security vulnerabilities (SQL/command injection, hardcoded secrets or "
+        "credentials, SSRF, path traversal, authentication/authorization bypass, unsafe "
+        "deserialization): a dedicated security reviewer handles them, and duplicates are noise."
     ),
 )
 SECURITY_PASS = PassSpec(
@@ -162,7 +170,9 @@ TEST_PASS = PassSpec(
         "cases (error paths, empty/None inputs, boundaries) that lack tests. Use category "
         '"missing_test", anchor each finding on the added line that introduces the untested '
         "behaviour, and put a concrete, runnable pytest (or the project's unit test framework) "
-        "test stub in suggested_fix."
+        "test in suggested_fix. Keep suggested_fix to ONE concise test of 5-12 lines (no "
+        "imports or fixtures beyond what that test needs), and escape it as a valid JSON "
+        'string: newlines as \\n, double quotes as \\", backslashes as \\\\.'
     ),
 )
 PASSES: tuple[PassSpec, ...] = (BUG_PASS, SECURITY_PASS, TEST_PASS)
@@ -309,6 +319,35 @@ def parse_llm_output(content: str | None) -> LLMReviewOutput:
     return LLMReviewOutput.model_validate_json(text)
 
 
+def extract_llm_output(content: str | None) -> LLMReviewOutput:
+    """Parse a reply produced without ``json_object`` mode.
+
+    Such replies may wrap the object in prose or fences, so the outermost ``{...}`` is
+    cut out first; the object itself is still validated strictly.
+    """
+    if content is None or not content.strip():
+        raise ValueError("empty response from model")
+    text = content.strip()
+    if m := _FENCE.match(text):
+        text = m.group(1)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end < start:
+        raise ValueError("no JSON object found in model response")
+    return LLMReviewOutput.model_validate_json(text[start : end + 1])
+
+
+_JSON_FAILURE_MARKERS = ("json_validate_failed", "failed to generate json", "json")
+
+
+def _is_json_mode_rejection(exc: Exception) -> bool:
+    """True for a provider 400 caused by ``json_object`` generation failing (e.g. Groq)."""
+    if type(exc).__name__ != "BadRequestError" and getattr(exc, "status_code", None) != 400:
+        return False
+    body = getattr(exc, "body", None)
+    text = f"{exc} {json.dumps(body, default=str) if body is not None else ''}".lower()
+    return any(marker in text for marker in _JSON_FAILURE_MARKERS)
+
+
 def _describe_error(exc: Exception) -> str:
     if isinstance(exc, ValidationError):
         errs = exc.errors(include_url=False)[:5]
@@ -348,12 +387,16 @@ class LLMReviewer:
         max_retries: int = DEFAULT_MAX_RETRIES,
         temperature: float = 0.0,
         prompt_char_budget: int = DEFAULT_PROMPT_CHAR_BUDGET,
+        max_tokens: int | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.model = model if model is not None else self.settings.llm_model
         self.max_retries = max(0, max_retries)
         self.temperature = temperature
         self.prompt_char_budget = prompt_char_budget
+        # Tight output caps truncate the JSON mid-string, which providers report as a JSON
+        # generation failure; never go below a generous floor.
+        self.max_tokens = None if max_tokens is None else max(MIN_MAX_TOKENS, max_tokens)
         self._client = client
         self.graph = self._build_graph()
 
@@ -447,20 +490,36 @@ class LLMReviewer:
             },
         ]
         last_error: Exception | None = None
-        for _ in range(self.max_retries + 1):
+        json_mode = True
+        validation_attempts = 0
+        while validation_attempts <= self.max_retries:
             tele.attempts += 1
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature,
-                response_format={"type": "json_object"},
-            )
+            kwargs: dict[str, Any] = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": self.temperature,
+            }
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            if self.max_tokens is not None:
+                kwargs["max_tokens"] = self.max_tokens
+            try:
+                response = await self.client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                if json_mode and _is_json_mode_rejection(exc):
+                    # One extra attempt without json_object mode; it does not consume the
+                    # schema-correction budget. A second failure propagates to run_pass.
+                    logger.info("llm_reviewer: %s pass retrying without json mode", spec.name)
+                    json_mode = False
+                    continue
+                raise
+            validation_attempts += 1
             in_tok, out_tok = _usage(response)
             tele.input_tokens += in_tok
             tele.output_tokens += out_tok
             content = _content(response)
             try:
-                return parse_llm_output(content)
+                return parse_llm_output(content) if json_mode else extract_llm_output(content)
             except (ValidationError, ValueError) as exc:
                 last_error = exc
                 messages += [

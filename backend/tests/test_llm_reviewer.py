@@ -21,6 +21,7 @@ from app.services.llm_reviewer import (
     _compress_ranges,
     build_system_prompt,
     build_user_prompt,
+    extract_llm_output,
     merge_telemetry,
     parse_llm_output,
     review_pr,
@@ -469,3 +470,139 @@ def test_default_client_built_from_settings() -> None:
     client = LLMReviewer(settings=settings).client
     assert str(client.base_url).startswith("http://localhost:11434/v1")
     assert client.api_key == "not-needed"
+
+
+# ------------------------------------------- provider json_object rejection
+
+
+def _json_bad_request() -> Exception:
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    body = {
+        "error": {
+            "message": "Failed to generate JSON. Please adjust your prompt.",
+            "type": "invalid_request_error",
+            "code": "json_validate_failed",
+        }
+    }
+    return openai.BadRequestError(
+        "Error code: 400 - Failed to generate JSON",
+        response=httpx.Response(400, request=request, json=body),
+        body=body["error"],
+    )
+
+
+async def test_json_mode_bad_request_retries_without_response_format(settings, parsed, ctx) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "test":
+            if "response_format" in kwargs:
+                raise _json_bad_request()
+            # Without json mode the model may wrap the object in prose or fences.
+            fix = "def test_login_returns_name():\n    assert login(user, 'ls') == 'bob'"
+            body = payload(finding_json(category="missing_test", suggested_fix=fix))
+            return _response(f"Here is the review:\n```json\n{body}\n```")
+        return _response(payload())
+
+    client = FakeClient(handler)
+    result = await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+
+    test = result.telemetry.get_pass("test")
+    assert test.error is None and test.attempts == 2
+    calls = client.calls_for("test")
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in calls[1]
+    assert [f.category for f in result.test_findings] == [Category.MISSING_TEST]
+    # Other passes keep json mode and made a single call each.
+    assert len(client.calls_for("bug")) == 1 and len(client.calls_for("security")) == 1
+
+
+async def test_json_mode_bad_request_fallback_still_validates_strictly(
+    settings, parsed, ctx
+) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "test" and "response_format" in kwargs:
+            raise _json_bad_request()
+        if name == "test":
+            return _response("Findings: " + payload(finding_json(unexpected="x")))
+        return _response(payload())
+
+    client = FakeClient(handler)
+    result = await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+    test = result.telemetry.get_pass("test")
+    # 1 rejected json-mode call + 2 plain-mode calls (initial + schema correction).
+    assert test.attempts == 3
+    assert test.error is not None and "unexpected" in test.error
+    assert all("response_format" not in c for c in client.calls_for("test")[1:])
+    assert result.test_findings == []
+
+
+async def test_json_mode_bad_request_twice_records_error(settings, parsed, ctx) -> None:
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "test":
+            raise _json_bad_request()
+        return _response(payload(finding_json()) if name == "bug" else payload())
+
+    client = FakeClient(handler)
+    result = await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+
+    test = result.telemetry.get_pass("test")
+    assert test.attempts == 2
+    assert len(client.calls_for("test")) == 2
+    assert test.error is not None and test.error.startswith("BadRequestError")
+    assert result.test_findings == []
+    assert result.telemetry.errors == {"test": test.error}
+    assert [f.line_start for f in result.bug_findings] == [7]
+
+
+async def test_unrelated_bad_request_is_not_retried(settings, parsed, ctx) -> None:
+    import httpx
+    import openai
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "bug":
+            request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+            raise openai.BadRequestError(
+                "Error code: 400 - model not found",
+                response=httpx.Response(400, request=request),
+                body={"message": "model not found", "code": "model_not_found"},
+            )
+        return _response(payload())
+
+    client = FakeClient(handler)
+    result = await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+    assert len(client.calls_for("bug")) == 1
+    assert result.telemetry.get_pass("bug").error.startswith("BadRequestError")
+
+
+def test_extract_llm_output_handles_prose_but_stays_strict() -> None:
+    assert extract_llm_output("Sure:\n" + payload(finding_json()) + "\nDone.").findings
+    with pytest.raises(ValidationError):
+        extract_llm_output("x " + payload(finding_json(unexpected=1)))
+    with pytest.raises(ValueError):
+        extract_llm_output("no json here")
+    with pytest.raises(ValueError):
+        extract_llm_output("  ")
+
+
+async def test_max_tokens_floor_and_default(settings, parsed, ctx) -> None:
+    client = FakeClient(empty_handler())
+    await LLMReviewer(client=client, settings=settings).review(parsed, ctx)
+    assert all("max_tokens" not in c for c in client.completions.calls)
+
+    client = FakeClient(empty_handler())
+    await LLMReviewer(client=client, settings=settings, max_tokens=512).review(parsed, ctx)
+    assert {c["max_tokens"] for c in client.completions.calls} == {2048}
+
+    assert LLMReviewer(client=client, settings=settings, max_tokens=8000).max_tokens == 8000
+
+
+def test_prompts_split_security_from_bugs_and_bound_test_snippets() -> None:
+    bug = build_system_prompt(BUG_PASS)
+    assert "Do NOT report security vulnerabilities" in bug
+    for term in ("SQL/command injection", "hardcoded secrets", "SSRF", "path traversal"):
+        assert term in bug
+    assert "dedicated security reviewer" in bug
+    test = build_system_prompt(TEST_PASS)
+    assert "5-12 lines" in test and "valid JSON" in test
