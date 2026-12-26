@@ -43,7 +43,12 @@ export function formatPercent(rate: number | null | undefined, digits = 0): stri
   return `${(rate * 100).toFixed(digits)}%`;
 }
 
-export function formatDate(iso: string): string {
+/**
+ * Format an ISO timestamp. With no `timeZone` this uses the runtime's local zone, so it is
+ * NOT deterministic between server and browser: render it via `<Timestamp>`, which shows
+ * `formatDateUTC` until the component has mounted.
+ */
+export function formatDate(iso: string, timeZone?: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return new Intl.DateTimeFormat("en-US", {
@@ -52,7 +57,15 @@ export function formatDate(iso: string): string {
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    timeZone,
   }).format(d);
+}
+
+/** Deterministic (UTC) rendering, identical on server and client: `Dec 26, 2026, 02:05 PM UTC`. */
+export function formatDateUTC(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${formatDate(iso, "UTC")} UTC`;
 }
 
 export function formatRelative(iso: string, now = Date.now()): string {

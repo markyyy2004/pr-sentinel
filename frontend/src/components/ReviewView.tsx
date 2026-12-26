@@ -11,7 +11,6 @@ import {
   SEVERITY_RANK,
   SOURCE_LABEL,
   cx,
-  formatDate,
   formatMs,
   formatNumber,
 } from "@/lib/format";
@@ -28,6 +27,7 @@ import {
 } from "@/lib/types";
 import { DiffFile } from "./DiffViewer";
 import { FindingCard } from "./FindingCard";
+import { Timestamp } from "./Timestamp";
 import {
   CATEGORY_STYLE,
   Card,
@@ -273,7 +273,7 @@ function ReviewHeader({ review, findings }: { review: ReviewDetail; findings: Fi
               ← History
             </Link>
             <span className="font-mono">#{run.id}</span>
-            <span>{formatDate(run.created_at)}</span>
+            <Timestamp iso={run.created_at} />
             {run.status !== "completed" && (
               <span className="rounded border border-line-strong px-1.5 font-mono uppercase">{run.status}</span>
             )}

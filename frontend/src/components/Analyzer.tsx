@@ -139,8 +139,8 @@ export function Analyzer() {
                           : "border-line bg-raised hover:border-line-strong hover:bg-overlay",
                       )}
                     >
-                      <div className="text-sm font-medium text-fg">{s.label}</div>
-                      <div className="mt-0.5 text-xs leading-snug text-muted">{s.blurb}</div>
+                      <span className="block text-sm font-medium text-fg">{s.label}</span>
+                      <span className="mt-0.5 block text-xs leading-snug text-muted">{s.blurb}</span>
                     </button>
                   ))}
                 </div>

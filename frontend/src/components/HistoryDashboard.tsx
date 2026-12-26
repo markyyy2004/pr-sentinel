@@ -10,14 +10,13 @@ import {
   SEVERITY_LABEL,
   SOURCE_LABEL,
   cx,
-  formatDate,
   formatMs,
   formatNumber,
   formatPercent,
-  formatRelative,
 } from "@/lib/format";
 import { CATEGORIES, SEVERITIES, SOURCES, type ReviewList, type StatsResponse } from "@/lib/types";
 import { SourceBar } from "./ReviewView";
+import { Timestamp } from "./Timestamp";
 import {
   CATEGORY_STYLE,
   Card,
@@ -279,8 +278,8 @@ function ReviewsTable({
                   <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-muted">
                     {formatMs(r.latency_ms)}
                   </td>
-                  <td className="px-4 py-3 text-right text-xs whitespace-nowrap text-muted" title={formatDate(r.created_at)}>
-                    {formatRelative(r.created_at)}
+                  <td className="px-4 py-3 text-right text-xs whitespace-nowrap text-muted">
+                    <Timestamp iso={r.created_at} relative />
                   </td>
                 </tr>
               );
