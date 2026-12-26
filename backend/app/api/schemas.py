@@ -33,15 +33,15 @@ class AnalyzeRequest(BaseModel):
     raw_diff: str | None = Field(default=None, max_length=MAX_DIFF_CHARS)
     title: str | None = Field(default=None, max_length=500)
     source_files: dict[str, str] | None = None
-    # Phase 5: fetch the diff from GitHub. Accepted but answered with 501 for now.
+    # Fetch the diff (and full .py sources) from GitHub instead of sending raw_diff.
     pr_url: str | None = Field(default=None, max_length=2048)
     enable_static: bool = True
     enable_grounding: bool = True
 
     @model_validator(mode="after")
     def _need_a_diff(self) -> AnalyzeRequest:
-        if self.pr_url is None and self.raw_diff is None:
-            raise ValueError("raw_diff is required (pr_url fetching is not available yet)")
+        if (self.pr_url is None) == (self.raw_diff is None):
+            raise ValueError("provide exactly one of raw_diff or pr_url")
         return self
 
 

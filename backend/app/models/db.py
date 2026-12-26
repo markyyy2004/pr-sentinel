@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, event
+from sqlalchemy import JSON, BigInteger, DateTime, Float, ForeignKey, Integer, String, Text, event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -93,6 +93,32 @@ class Feedback(Base):
     )
 
     finding: Mapped[FindingRecord] = relationship(back_populates="feedback")
+
+
+class WebhookDelivery(Base):
+    """One verified GitHub webhook delivery; ``delivery_id`` makes redeliveries idempotent."""
+
+    __tablename__ = "webhook_deliveries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    delivery_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    event: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    repo_full_name: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # ping | ignored | queued | running | completed | failed
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    review_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("reviews.id", ondelete="SET NULL"), nullable=True
+    )
+    github_review_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
 
 
 def make_engine(database_url: str) -> AsyncEngine:

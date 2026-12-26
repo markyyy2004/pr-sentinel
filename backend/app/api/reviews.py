@@ -27,6 +27,13 @@ from app.config import Settings
 from app.models.db import Feedback, FindingRecord, ReviewRun
 from app.models.schemas import FeedbackVerdict
 from app.services.diff_parser import DiffParseError, ParsedDiff, parse_diff
+from app.services.github_client import (
+    GitHubClient,
+    GitHubError,
+    GitHubNotFoundError,
+    PRBundle,
+    parse_pr_url,
+)
 from app.services.review_pipeline import PipelineTelemetry, run_review_pipeline
 
 router = APIRouter(prefix="/api", tags=["reviews"])
@@ -46,9 +53,21 @@ def get_llm_client(request: Request) -> Any | None:
     return getattr(request.app.state, "llm_client", None)
 
 
+def get_github_client(request: Request) -> GitHubClient:
+    client = getattr(request.app.state, "github_client", None)
+    if client is None:  # outside the lifespan (should not happen in practice)
+        settings: Settings = request.app.state.settings
+        client = GitHubClient(
+            settings.github_token.get_secret_value() or None, base_url=settings.github_api_url
+        )
+        request.app.state.github_client = client
+    return client
+
+
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 SettingsDep = Annotated[Settings, Depends(get_settings_dep)]
 LLMClientDep = Annotated[Any | None, Depends(get_llm_client)]
+GitHubClientDep = Annotated[GitHubClient, Depends(get_github_client)]
 
 
 def _detail(run: ReviewRun, parsed: ParsedDiff | None = None) -> ReviewDetail:
@@ -69,26 +88,62 @@ def _detail(run: ReviewRun, parsed: ParsedDiff | None = None) -> ReviewDetail:
     )
 
 
+async def _fetch_bundle(github: GitHubClient, pr_url: str) -> PRBundle:
+    """Fetch a PR for ``pr_url``, mapping failures to 422 / 404 / 502."""
+    try:
+        owner, repo, number = parse_pr_url(pr_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        return await github.fetch_pr_bundle(owner, repo, number)
+    except GitHubNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Pull request {owner}/{repo}#{number} was not found on GitHub "
+            "(or GITHUB_TOKEN cannot access it).",
+        ) from exc
+    except GitHubError as exc:  # rate limit, auth, network, 5xx
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
 @router.post("/reviews/analyze", response_model=ReviewDetail, status_code=status.HTTP_201_CREATED)
 async def analyze(
     body: AnalyzeRequest,
     session: SessionDep,
     settings: SettingsDep,
     llm_client: LLMClientDep,
+    github: GitHubClientDep,
 ) -> ReviewDetail:
+    raw_diff = body.raw_diff
+    title = body.title
+    source_files = body.source_files
+    repo_name: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    head_sha: str | None = None
+
     if body.pr_url is not None:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="Fetching diffs from a pull request URL is not implemented yet; "
-            "send raw_diff instead.",
-        )
-    assert body.raw_diff is not None  # guaranteed by AnalyzeRequest's validator
+        bundle = await _fetch_bundle(github, body.pr_url)
+        raw_diff = bundle.raw_diff
+        title = title or bundle.title or None
+        # Explicitly supplied source files win over fetched ones.
+        source_files = {**bundle.source_files, **(body.source_files or {})}
+        repo_name = bundle.repo_full_name
+        pr_number = bundle.pr_number
+        pr_url = bundle.html_url
+        head_sha = bundle.head_sha
+
+    assert raw_diff is not None  # guaranteed by AnalyzeRequest's validator
     try:
         run, output = await run_review_pipeline(
             session,
-            body.raw_diff,
-            title=body.title,
-            source_files=body.source_files,
+            raw_diff,
+            title=title,
+            source_files=source_files,
+            repo_name=repo_name,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            head_sha=head_sha,
             settings=settings,
             llm_client=llm_client,
             enable_static=body.enable_static,

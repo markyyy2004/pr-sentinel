@@ -92,13 +92,6 @@ async def test_analyze_empty_diff_approves(api, llm):
     assert llm.calls == []
 
 
-async def test_analyze_pr_url_not_implemented(api):
-    resp = await api.post(
-        "/api/reviews/analyze", json={"pr_url": "https://github.com/acme/app/pull/1"}
-    )
-    assert resp.status_code == 501
-
-
 @pytest.mark.parametrize(
     "body",
     [

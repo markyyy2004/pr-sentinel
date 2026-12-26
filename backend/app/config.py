@@ -24,6 +24,7 @@ class Settings(BaseSettings):
 
     github_token: SecretStr = SecretStr("")
     github_webhook_secret: SecretStr = SecretStr("")
+    github_api_url: str = "https://api.github.com"
 
     database_url: str = "sqlite+aiosqlite:///./pr_sentinel.db"
 
