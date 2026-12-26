@@ -1,6 +1,5 @@
 """Pydantic v2 schemas. All LLM structured outputs must use these strict models."""
 
-from datetime import datetime
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -64,16 +63,17 @@ class ReviewStatus(StrEnum):
     FAILED = "failed"
 
 
-class ReviewRead(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class Verdict(StrEnum):
+    """Overall review outcome (mirrors GitHub's pull request review events)."""
 
-    id: int
-    repo_full_name: str
-    pr_number: int
-    head_sha: str
-    status: ReviewStatus
-    created_at: datetime
-    findings: list[Finding] = []
+    APPROVE = "APPROVE"
+    COMMENT = "COMMENT"
+    REQUEST_CHANGES = "REQUEST_CHANGES"
+
+
+class FeedbackVerdict(StrEnum):
+    HELPFUL = "helpful"
+    FALSE_POSITIVE = "false_positive"
 
 
 class HealthResponse(BaseModel):

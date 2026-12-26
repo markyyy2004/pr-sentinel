@@ -27,6 +27,8 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite+aiosqlite:///./pr_sentinel.db"
 
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+
     # Grounding / filtering rules (see CLAUDE.md)
     max_findings_per_pr: int = Field(default=8, ge=1)
     min_confidence: float = Field(default=0.65, ge=0.0, le=1.0)

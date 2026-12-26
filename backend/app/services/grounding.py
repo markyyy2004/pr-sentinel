@@ -5,13 +5,19 @@
    ``±window`` lines, merging them into ``source=hybrid``.
 3. Drop findings below ``min_confidence``, then keep the top ``max_findings``
    ordered by severity, then confidence.
+
+``finalize_findings_with_stats`` applies the same rules and also reports exactly
+how many findings each stage removed; ``compute_verdict`` turns the final list
+into a review verdict.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 
-from app.models.schemas import Finding, Severity, Source
+from pydantic import BaseModel, ConfigDict
+
+from app.models.schemas import Category, Finding, Severity, Source, Verdict
 from app.services.diff_parser import ParsedDiff
 
 SEVERITY_RANK: dict[Severity, int] = {
@@ -116,7 +122,103 @@ def finalize_findings(
     max_findings: int,
     window: int,
 ) -> list[Finding]:
+    return finalize_findings_with_stats(
+        static,
+        llm,
+        parsed,
+        min_confidence=min_confidence,
+        max_findings=max_findings,
+        window=window,
+    ).findings
+
+
+# ------------------------------------------------------------ stats + verdict
+
+
+class GroundingStats(BaseModel):
+    """Per-stage drop counters. Invariant::
+
+    raw_static + raw_llm - ungrounded - deduped - low_confidence - capped == final
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    raw_static_count: int = 0
+    raw_llm_count: int = 0
+    dropped_ungrounded_count: int = 0
+    deduped_count: int = 0
+    dropped_low_confidence_count: int = 0
+    capped_count: int = 0
+    final_count: int = 0
+    grounding_enabled: bool = True
+
+
+class GroundingResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    findings: list[Finding]
+    stats: GroundingStats
+
+
+def finalize_findings_with_stats(
+    static: Iterable[Finding],
+    llm: Iterable[Finding],
+    parsed: ParsedDiff,
+    *,
+    min_confidence: float,
+    max_findings: int,
+    window: int,
+    enable_grounding: bool = True,
+) -> GroundingResult:
+    """``finalize_findings`` plus exact per-stage drop counters.
+
+    ``deduped_count`` covers both LLM-vs-LLM duplicates and LLM findings folded
+    into a static finding as ``hybrid``. With ``enable_grounding=False`` (ablation
+    baseline) every rule is skipped and all raw findings are returned, ranked.
+    """
+    static, llm = list(static), list(llm)
+    stats = GroundingStats(
+        raw_static_count=len(static),
+        raw_llm_count=len(llm),
+        grounding_enabled=enable_grounding,
+    )
+    if not enable_grounding:
+        everything = sorted([*static, *llm], key=_sort_key)
+        stats.final_count = len(everything)
+        return GroundingResult(findings=everything, stats=stats)
+
     grounded_static = ground_findings(static, parsed)
-    grounded_llm = dedupe_llm_findings(ground_findings(llm, parsed), window)
+    grounded_llm_raw = ground_findings(llm, parsed)
+    stats.dropped_ungrounded_count = (
+        len(static) - len(grounded_static) + len(llm) - len(grounded_llm_raw)
+    )
+
+    grounded_llm = dedupe_llm_findings(grounded_llm_raw, window)
     merged = merge_static_and_llm(grounded_static, grounded_llm, window)
-    return rank_and_cap(merged, min_confidence, max_findings)
+    stats.deduped_count = len(grounded_static) + len(grounded_llm_raw) - len(merged)
+
+    confident = [f for f in merged if f.confidence >= min_confidence]
+    stats.dropped_low_confidence_count = len(merged) - len(confident)
+
+    final = sorted(confident, key=_sort_key)[:max_findings]
+    stats.capped_count = len(confident) - len(final)
+    stats.final_count = len(final)
+    return GroundingResult(findings=final, stats=stats)
+
+
+_BLOCKING_SEVERITIES = frozenset({Severity.CRITICAL, Severity.HIGH})
+_BLOCKING_CATEGORIES = frozenset({Category.BUG, Category.SECURITY})
+
+
+def compute_verdict(findings: Iterable[Finding]) -> Verdict:
+    """REQUEST_CHANGES on any critical/high bug or security finding, APPROVE when
+    there are no findings, otherwise COMMENT."""
+    findings = list(findings)
+    if not findings:
+        return Verdict.APPROVE
+    if any(
+        f.severity in _BLOCKING_SEVERITIES and f.category in _BLOCKING_CATEGORIES
+        for f in findings
+    ):
+        return Verdict.REQUEST_CHANGES
+    return Verdict.COMMENT
