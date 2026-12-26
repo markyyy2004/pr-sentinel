@@ -5,7 +5,9 @@ Two scanners, both grounded to the diff:
 * A regex secret scanner over **added** lines of every parsed file.
 * ``ruff`` (pyflakes / bugbear / bandit-port rules) and ``bandit`` run on the changed
   Python files, materialised in a temporary directory. Only issues that land on a
-  ``ParsedFile.valid_new_lines`` line are kept.
+  ``ParsedFile.valid_new_lines`` line are kept. Test files keep ruff ``F``/``B`` but
+  skip bandit and ruff ``S`` (``assert``, ``random`` and fixtures are normal there);
+  the secret scanner still covers them.
 
 When the full post-change file is not available, the file is reconstructed from the
 diff's new-side lines (gaps become blank lines) so reported line numbers still match.
@@ -28,6 +30,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from app.models.schemas import Category, Finding, Severity, Source
+from app.services.context_builder import is_test_file
 from app.services.diff_parser import FileStatus, ParsedDiff, ParsedFile
 
 logger = logging.getLogger(__name__)
@@ -352,6 +355,11 @@ def run_bandit(root: Path) -> list[dict[str, Any]]:
     return [r for r in data["results"] if isinstance(r, dict)]
 
 
+def _is_test(meta: _Materialized) -> bool:
+    """Test files skip bandit and ruff ``S`` rules; secrets and ``F``/``B`` still apply."""
+    return is_test_file(meta.parsed_file.file_path)
+
+
 def _ruff_classify(code: str) -> tuple[Category, Severity, float]:
     if code.startswith("S"):
         return Category.SECURITY, Severity.HIGH if code in _RUFF_HIGH else Severity.MEDIUM, 0.95
@@ -376,6 +384,8 @@ def ruff_findings(
             continue
         if meta.reconstructed and code in PARTIAL_UNSAFE_RUFF_CODES:
             continue
+        if code.startswith("S") and _is_test(meta):
+            continue  # security lint is noise in tests (assert, random, fixtures)
         try:
             start = int(diag["location"]["row"])
             end = int((diag.get("end_location") or {}).get("row", start))
@@ -413,7 +423,7 @@ def bandit_findings(
     for res in results:
         rel = _relative(str(res.get("filename", "")), root)
         meta = files.get(rel) if rel else None
-        if meta is None:
+        if meta is None or _is_test(meta):
             continue
         try:
             start = int(res["line_number"])

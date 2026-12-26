@@ -1,0 +1,28 @@
+diff --git a/app/services/users.py b/app/services/users.py
+index 2d5bae0..18942d0 100644
+--- a/app/services/users.py
++++ b/app/services/users.py
+@@ -14,5 +14,10 @@
+         """Return the user, or None when no such user exists."""
+         return self.repo.find_by_id(user_id)
+ 
++    def get_display_name(self, user_id: int) -> str:
++        """Name shown in the navbar: the profile display name, title-cased."""
++        user = self.repo.find_by_id(user_id)
++        return user.profile.display_name.strip().title()
++
+     def list_active(self) -> list[User]:
+         return [u for u in self.repo.all() if u.is_active]
+diff --git a/tests/test_users.py b/tests/test_users.py
+index 2d7e70a..e833949 100644
+--- a/tests/test_users.py
++++ b/tests/test_users.py
+@@ -5,3 +5,8 @@
+ def test_get_user_returns_user():
+     repo = FakeUserRepository([make_user(id=1)])
+     assert UserService(repo).get_user(1).id == 1
++
++
++def test_get_display_name_title_cases():
++    repo = FakeUserRepository([make_user(id=1, display_name="  ada lovelace ")])
++    assert UserService(repo).get_display_name(1) == "Ada Lovelace"

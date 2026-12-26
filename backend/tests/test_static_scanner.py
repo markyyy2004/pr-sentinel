@@ -183,6 +183,39 @@ def test_tools_keep_only_issues_on_valid_new_lines() -> None:
     assert undefined.confidence == 1.0
 
 
+TEST_FILE_SOURCE = [
+    "import random",
+    "import subprocess",
+    "",
+    "",
+    "def test_jitter(items=[]):",
+    "    rng = random.Random(42)",
+    "    subprocess.call('echo hi', shell=True)",
+    f"    key = '{AWS_KEY}'",
+    "    assert rng.random() < 1",
+]
+
+
+def test_test_files_skip_security_lint_but_keep_secrets_and_bug_rules() -> None:
+    diff = _new_file_diff("tests/test_jitter.py", TEST_FILE_SOURCE)
+    findings = scan_static(parse_diff(diff))
+    titles = [f.title for f in findings]
+
+    assert not any(t.startswith("[bandit") for t in titles)
+    assert not any(t.startswith("[ruff S") for t in titles)
+    [secret] = [f for f in findings if f.title == "Hardcoded AWS access key ID"]
+    assert secret.line_start == 8 and secret.severity is Severity.CRITICAL
+    assert any(t.startswith("[ruff B006]") for t in titles)  # bug rules still run
+
+
+def test_same_code_outside_tests_still_gets_security_lint() -> None:
+    diff = _new_file_diff("app/jitter.py", TEST_FILE_SOURCE)
+    findings = scan_static(parse_diff(diff))
+    by_line = {f.line_start: f.title for f in findings if f.category is Category.SECURITY}
+    assert by_line[6].startswith("[bandit B311]")  # random.Random
+    assert by_line[7].startswith("[bandit")  # subprocess shell=True
+
+
 def test_new_file_is_reconstructed_from_diff_when_source_missing() -> None:
     parsed = parse_diff(_new_file_diff("pkg/new.py", NEW_SOURCE.splitlines()))
     findings = scan_python_tools(parsed)

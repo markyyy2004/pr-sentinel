@@ -1,0 +1,56 @@
+diff --git a/app/utils/retry.py b/app/utils/retry.py
+new file mode 100644
+index 0000000..91242e5
+--- /dev/null
++++ b/app/utils/retry.py
+@@ -0,0 +1,21 @@
++"""Retry policy for outbound HTTP calls."""
++
++from __future__ import annotations
++
++import random
++
++
++def compute_backoff(
++    attempt: int,
++    *,
++    base: float = 0.5,
++    cap: float = 30.0,
++    rng: random.Random | None = None,
++) -> float:
++    """Full-jitter exponential backoff (seconds) for 0-indexed ``attempt``."""
++    if attempt < 0:
++        raise ValueError("attempt must be >= 0")
++    if base <= 0 or cap <= 0:
++        raise ValueError("base and cap must be positive")
++    ceiling = min(cap, base * (2**attempt))
++    return (rng or random.Random()).uniform(0, ceiling)  # noqa: S311 - jitter, not crypto
+diff --git a/tests/test_retry.py b/tests/test_retry.py
+new file mode 100644
+index 0000000..46358d4
+--- /dev/null
++++ b/tests/test_retry.py
+@@ -0,0 +1,23 @@
++import random
++
++import pytest
++
++from app.utils.retry import compute_backoff
++
++
++@pytest.mark.parametrize("attempt", [0, 1, 5, 20])
++def test_backoff_is_within_ceiling(attempt):
++    delay = compute_backoff(attempt, base=0.5, cap=10.0, rng=random.Random(42))
++    assert 0 <= delay <= min(10.0, 0.5 * 2**attempt)
++
++
++def test_backoff_is_deterministic_with_seeded_rng():
++    a = compute_backoff(3, rng=random.Random(1))
++    b = compute_backoff(3, rng=random.Random(1))
++    assert a == b
++
++
++@pytest.mark.parametrize(("kwargs"), [{"attempt": -1}, {"attempt": 1, "base": 0}])
++def test_backoff_rejects_bad_input(kwargs):
++    with pytest.raises(ValueError):
++        compute_backoff(**kwargs)

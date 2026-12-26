@@ -1,0 +1,62 @@
+diff --git a/app/config_loader.py b/app/config_loader.py
+index 638acef..e90673f 100644
+--- a/app/config_loader.py
++++ b/app/config_loader.py
+@@ -3,7 +3,22 @@
+ from __future__ import annotations
+ 
+ import os
++from collections.abc import Mapping
++
++_TRUE = frozenset({"1", "true", "yes", "on"})
++_FALSE = frozenset({"0", "false", "no", "off", ""})
+ 
+ 
+-def feature_enabled(name: str) -> bool:
+-    return os.environ.get(f"FEATURE_{name.upper()}", "") == "1"
++def parse_bool(raw: str, *, default: bool = False) -> bool:
++    """Parse a boolean env value; unrecognised values fall back to ``default``."""
++    value = raw.strip().lower()
++    if value in _TRUE:
++        return True
++    if value in _FALSE:
++        return False
++    return default
++
++
++def feature_enabled(name: str, env: Mapping[str, str] | None = None) -> bool:
++    source = os.environ if env is None else env
++    return parse_bool(source.get(f"FEATURE_{name.upper()}", ""))
+diff --git a/tests/test_config_loader.py b/tests/test_config_loader.py
+index 7d7b39b..2abef19 100644
+--- a/tests/test_config_loader.py
++++ b/tests/test_config_loader.py
+@@ -1,6 +1,27 @@
+-from app.config_loader import feature_enabled
++import pytest
++
++from app.config_loader import feature_enabled, parse_bool
+ 
+ 
+ def test_feature_enabled(monkeypatch):
+     monkeypatch.setenv("FEATURE_BETA", "1")
+     assert feature_enabled("beta")
++
++
++@pytest.mark.parametrize("raw", ["1", "TRUE", " yes ", "On"])
++def test_parse_bool_truthy(raw):
++    assert parse_bool(raw) is True
++
++
++@pytest.mark.parametrize("raw", ["0", "false", "", "OFF"])
++def test_parse_bool_falsy(raw):
++    assert parse_bool(raw, default=True) is False
++
++
++def test_parse_bool_unknown_uses_default():
++    assert parse_bool("maybe", default=True) is True
++
++
++def test_feature_enabled_reads_injected_env():
++    assert feature_enabled("beta", env={"FEATURE_BETA": "yes"})
++    assert not feature_enabled("beta", env={})

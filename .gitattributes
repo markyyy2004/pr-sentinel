@@ -1,0 +1,2 @@
+# Eval fixtures are byte-exact unified diffs: never rewrite their line endings.
+evals/dataset/* text eol=lf

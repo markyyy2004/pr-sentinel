@@ -1,0 +1,60 @@
+diff --git a/app/utils/text.py b/app/utils/text.py
+index 40446bb..c4600b2 100644
+--- a/app/utils/text.py
++++ b/app/utils/text.py
+@@ -3,9 +3,20 @@
+ from __future__ import annotations
+ 
+ import re
++import unicodedata
+ 
+ _WS = re.compile(r"\s+")
++_NON_SLUG = re.compile(r"[^a-z0-9]+")
+ 
+ 
+ def normalize_whitespace(value: str) -> str:
+     return _WS.sub(" ", value).strip()
++
++
++def slugify(value: str, max_length: int = 60) -> str:
++    """URL-safe slug: ASCII-folded, lower-case, hyphen-separated, length-capped."""
++    if max_length < 1:
++        raise ValueError("max_length must be positive")
++    ascii_value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
++    slug = _NON_SLUG.sub("-", ascii_value.lower()).strip("-")
++    return slug[:max_length].rstrip("-")
+diff --git a/tests/test_text.py b/tests/test_text.py
+index f108535..b2ad4a3 100644
+--- a/tests/test_text.py
++++ b/tests/test_text.py
+@@ -1,5 +1,29 @@
+-from app.utils.text import normalize_whitespace
++import pytest
++
++from app.utils.text import normalize_whitespace, slugify
+ 
+ 
+ def test_normalize_whitespace_collapses_runs():
+     assert normalize_whitespace("  a \t b\n") == "a b"
++
++
++@pytest.mark.parametrize(
++    ("value", "expected"),
++    [
++        ("Hello, World!", "hello-world"),
++        ("  Crème brûlée  ", "creme-brulee"),
++        ("---", ""),
++        ("", ""),
++    ],
++)
++def test_slugify(value, expected):
++    assert slugify(value) == expected
++
++
++def test_slugify_truncates_without_trailing_hyphen():
++    assert slugify("aaa bbb", max_length=4) == "aaa"
++
++
++def test_slugify_rejects_non_positive_length():
++    with pytest.raises(ValueError):
++        slugify("x", max_length=0)

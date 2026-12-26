@@ -1,0 +1,45 @@
+diff --git a/app/services/exports.py b/app/services/exports.py
+index 9aa2713..9baeec6 100644
+--- a/app/services/exports.py
++++ b/app/services/exports.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import os
++import subprocess
+ from pathlib import Path
+ 
+ EXPORT_ROOT = Path(os.environ.get("EXPORT_ROOT", "/var/lib/app/exports"))
+@@ -10,3 +11,17 @@
+ 
+ def export_dir(user_id: int) -> Path:
+     return EXPORT_ROOT / str(user_id)
++
++
++def build_archive(user_id: int, archive_name: str) -> Path:
++    """Tar the user's export directory into ``archive_name`` (from the request body)."""
++    target = export_dir(user_id) / f"{archive_name}.tar.gz"
++    subprocess.run(f"tar -czf {target} -C {export_dir(user_id)} .", shell=True, check=True)
++    return target
++
++
++def read_export_file(user_id: int, filename: str) -> bytes:
++    """Serve one file of an export; ``filename`` comes from the download URL."""
++    path = os.path.join(export_dir(user_id), filename)
++    with open(path, "rb") as fh:
++        return fh.read()
+diff --git a/tests/test_exports.py b/tests/test_exports.py
+index 14b4915..b4b1cb4 100644
+--- a/tests/test_exports.py
++++ b/tests/test_exports.py
+@@ -1,5 +1,9 @@
+-from app.services.exports import export_dir
++from app.services.exports import build_archive, export_dir
+ 
+ 
+ def test_export_dir_is_per_user():
+     assert export_dir(3).name == "3"
++
++
++def test_build_archive_returns_path(tmp_export_root):
++    assert build_archive(3, "data").name == "data.tar.gz"

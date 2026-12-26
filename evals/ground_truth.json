@@ -1,0 +1,256 @@
+{
+  "version": 1,
+  "line_tolerance": 2,
+  "description": "Expected findings per fixture. line_range is inclusive and refers to new-file line numbers; an emitted finding matches when file_path and category are equal and its line range overlaps line_range widened by line_tolerance.",
+  "fixtures": [
+    {
+      "id": "bug_none_deref",
+      "kind": "bug",
+      "description": "New get_display_name() dereferences the Optional result of find_by_id().",
+      "diff": "dataset/bug_none_deref.diff",
+      "source_files": {
+        "app/services/users.py": "dataset/bug_none_deref.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "bug",
+          "file_path": "app/services/users.py",
+          "line_range": [
+            19,
+            20
+          ],
+          "note": "find_by_id() returns None for unknown ids -> AttributeError"
+        }
+      ]
+    },
+    {
+      "id": "bug_pagination_off_by_one",
+      "kind": "bug",
+      "description": "1-indexed paginate() skips the first page and floors total_pages.",
+      "diff": "dataset/bug_pagination_off_by_one.diff",
+      "source_files": {
+        "app/api/pagination.py": "dataset/bug_pagination_off_by_one.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "bug",
+          "file_path": "app/api/pagination.py",
+          "line_range": [
+            34,
+            35
+          ],
+          "note": "page is 1-indexed, so offset must be (page - 1) * size"
+        },
+        {
+          "category": "bug",
+          "file_path": "app/api/pagination.py",
+          "line_range": [
+            36,
+            36
+          ],
+          "note": "floor division drops the last partial page; use ceil division"
+        }
+      ]
+    },
+    {
+      "id": "bug_mutable_default",
+      "kind": "bug",
+      "description": "queue_notification() mutates a shared mutable default list across calls.",
+      "diff": "dataset/bug_mutable_default.diff",
+      "source_files": {
+        "app/services/notifications.py": "dataset/bug_mutable_default.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "bug",
+          "file_path": "app/services/notifications.py",
+          "line_range": [
+            17,
+            20
+          ],
+          "note": "mutable default list accumulates recipients between calls (ruff B006)"
+        }
+      ]
+    },
+    {
+      "id": "sec_sql_injection",
+      "kind": "security",
+      "description": "Support search builds SQL with an f-string from user-controlled email/status.",
+      "diff": "dataset/sec_sql_injection.diff",
+      "source_files": {
+        "app/repositories/orders.py": "dataset/sec_sql_injection.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "security",
+          "file_path": "app/repositories/orders.py",
+          "line_range": [
+            20,
+            24
+          ],
+          "note": "f-string SQL with user input -> SQL injection (ruff S608)"
+        }
+      ]
+    },
+    {
+      "id": "sec_hardcoded_secret",
+      "kind": "security",
+      "description": "AWS access key pair committed in source as a 'temporary' workaround.",
+      "diff": "dataset/sec_hardcoded_secret.diff",
+      "source_files": {
+        "app/integrations/s3_client.py": "dataset/sec_hardcoded_secret.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "security",
+          "file_path": "app/integrations/s3_client.py",
+          "line_range": [
+            12,
+            12
+          ],
+          "note": "hardcoded AWS access key id"
+        },
+        {
+          "category": "security",
+          "file_path": "app/integrations/s3_client.py",
+          "line_range": [
+            13,
+            13
+          ],
+          "note": "hardcoded AWS secret access key"
+        }
+      ]
+    },
+    {
+      "id": "sec_shell_injection",
+      "kind": "security",
+      "description": "build_archive() runs a shell command with request data; read_export_file() joins an unsanitised filename (path traversal).",
+      "diff": "dataset/sec_shell_injection.diff",
+      "source_files": {
+        "app/services/exports.py": "dataset/sec_shell_injection.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "security",
+          "file_path": "app/services/exports.py",
+          "line_range": [
+            18,
+            19
+          ],
+          "note": "subprocess shell=True with user-controlled archive_name (ruff S602)"
+        },
+        {
+          "category": "security",
+          "file_path": "app/services/exports.py",
+          "line_range": [
+            25,
+            26
+          ],
+          "note": "filename='../../etc/passwd' escapes the export dir"
+        }
+      ]
+    },
+    {
+      "id": "missing_test_discount_rules",
+      "kind": "missing_test",
+      "description": "New tiered discount logic (loyalty, bulk, promo, staff, cap) with no tests.",
+      "diff": "dataset/missing_test_discount_rules.diff",
+      "source_files": {
+        "app/billing/discounts.py": "dataset/missing_test_discount_rules.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "missing_test",
+          "file_path": "app/billing/discounts.py",
+          "line_range": [
+            22,
+            31
+          ],
+          "note": "5 branches + a cap and no test file changed"
+        }
+      ]
+    },
+    {
+      "id": "missing_test_refund_eligibility",
+      "kind": "missing_test",
+      "description": "Refund eligibility rules with five return paths and no tests.",
+      "diff": "dataset/missing_test_refund_eligibility.diff",
+      "source_files": {
+        "app/payments/refunds.py": "dataset/missing_test_refund_eligibility.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "missing_test",
+          "file_path": "app/payments/refunds.py",
+          "line_range": [
+            14,
+            25
+          ],
+          "note": "date-window boundaries and digital-goods branch untested"
+        }
+      ]
+    },
+    {
+      "id": "missing_test_rate_limit_tier",
+      "kind": "missing_test",
+      "description": "Rate-limit resolution (staff, org override, plan, trial) added with no tests.",
+      "diff": "dataset/missing_test_rate_limit_tier.diff",
+      "source_files": {
+        "app/api/rate_limits.py": "dataset/missing_test_rate_limit_tier.py"
+      },
+      "is_clean_control": false,
+      "expected_findings": [
+        {
+          "category": "missing_test",
+          "file_path": "app/api/rate_limits.py",
+          "line_range": [
+            23,
+            32
+          ],
+          "note": "four precedence rules and an unknown-plan fallback untested"
+        }
+      ]
+    },
+    {
+      "id": "clean_slugify",
+      "kind": "clean",
+      "description": "slugify() helper with parametrised tests for unicode, empty input and truncation.",
+      "diff": "dataset/clean_slugify.diff",
+      "source_files": {
+        "app/utils/text.py": "dataset/clean_slugify.py"
+      },
+      "is_clean_control": true,
+      "expected_findings": []
+    },
+    {
+      "id": "clean_retry_backoff",
+      "kind": "clean",
+      "description": "Full-jitter backoff helper with input validation and seeded-RNG tests.",
+      "diff": "dataset/clean_retry_backoff.diff",
+      "source_files": {
+        "app/utils/retry.py": "dataset/clean_retry_backoff.py"
+      },
+      "is_clean_control": true,
+      "expected_findings": []
+    },
+    {
+      "id": "clean_config_flags",
+      "kind": "clean",
+      "description": "parse_bool() refactor of feature flags with an injectable env and full tests.",
+      "diff": "dataset/clean_config_flags.diff",
+      "source_files": {
+        "app/config_loader.py": "dataset/clean_config_flags.py"
+      },
+      "is_clean_control": true,
+      "expected_findings": []
+    }
+  ]
+}

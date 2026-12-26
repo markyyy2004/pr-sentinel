@@ -1,0 +1,32 @@
+diff --git a/app/repositories/orders.py b/app/repositories/orders.py
+index d591a58..060b5eb 100644
+--- a/app/repositories/orders.py
++++ b/app/repositories/orders.py
+@@ -14,3 +14,12 @@
+     async def get(self, order_id: int) -> Order | None:
+         row = await self.conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+         return Order.from_row(row) if row else None
++
++    async def search_by_email(self, email: str, status: str = "paid") -> list[Order]:
++        """Support-dashboard search: every order placed with ``email``."""
++        query = (
++            f"SELECT * FROM orders WHERE customer_email = '{email}' "
++            f"AND status = '{status}' ORDER BY created_at DESC"
++        )
++        rows = await self.conn.fetch(query)
++        return [Order.from_row(r) for r in rows]
+diff --git a/tests/test_orders.py b/tests/test_orders.py
+new file mode 100644
+index 0000000..d0be5ab
+--- /dev/null
++++ b/tests/test_orders.py
+@@ -0,0 +1,9 @@
++import pytest
++
++from app.repositories.orders import OrderRepository
++
++
++@pytest.mark.asyncio
++async def test_search_by_email_returns_orders(db_conn, seeded_order):
++    orders = await OrderRepository(db_conn).search_by_email(seeded_order.customer_email)
++    assert [o.id for o in orders] == [seeded_order.id]

@@ -1,0 +1,35 @@
+diff --git a/app/services/notifications.py b/app/services/notifications.py
+index bcfe827..83983ee 100644
+--- a/app/services/notifications.py
++++ b/app/services/notifications.py
+@@ -11,3 +11,14 @@
+ 
+ def send_welcome(user_id: int) -> None:
+     enqueue("welcome_email", {"user_id": user_id})
++
++
++def queue_notification(
++    user_id: int, message: str, recipients: list[str] = []
++) -> list[str]:
++    """Queue ``message`` for ``user_id`` plus any extra recipients (e.g. team admins)."""
++    recipients.append(f"user:{user_id}")
++    for recipient in recipients:
++        enqueue("notification", {"to": recipient, "message": message})
++    logger.info("queued %d notifications", len(recipients))
++    return recipients
+diff --git a/tests/test_notifications.py b/tests/test_notifications.py
+index 549438a..a5d0a4f 100644
+--- a/tests/test_notifications.py
++++ b/tests/test_notifications.py
+@@ -1,6 +1,10 @@
+-from app.services.notifications import send_welcome
++from app.services.notifications import queue_notification, send_welcome
+ 
+ 
+ def test_send_welcome_enqueues(fake_queue):
+     send_welcome(7)
+     assert fake_queue.jobs == [("welcome_email", {"user_id": 7})]
++
++
++def test_queue_notification_includes_user(fake_queue):
++    assert queue_notification(7, "hi") == ["user:7"]

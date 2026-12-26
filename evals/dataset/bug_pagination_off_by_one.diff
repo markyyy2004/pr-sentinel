@@ -1,0 +1,43 @@
+diff --git a/app/api/pagination.py b/app/api/pagination.py
+index 5a9c374..219b992 100644
+--- a/app/api/pagination.py
++++ b/app/api/pagination.py
+@@ -18,3 +18,22 @@
+     page: int
+     page_size: int
+     total: int
++    total_pages: int
++
++
++def clamp_page_size(page_size: int | None) -> int:
++    if page_size is None:
++        return DEFAULT_PAGE_SIZE
++    return max(1, min(page_size, MAX_PAGE_SIZE))
++
++
++def paginate(items: Sequence[T], page: int = 1, page_size: int | None = None) -> Page[T]:
++    """Return one page of ``items``. ``page`` is 1-indexed, as in ``?page=1``."""
++    size = clamp_page_size(page_size)
++    page = max(page, 1)
++    offset = page * size
++    window = list(items[offset : offset + size])
++    total_pages = len(items) // size
++    return Page(
++        items=window, page=page, page_size=size, total=len(items), total_pages=total_pages
++    )
+diff --git a/tests/test_pagination.py b/tests/test_pagination.py
+new file mode 100644
+index 0000000..3cc3f32
+--- /dev/null
++++ b/tests/test_pagination.py
+@@ -0,0 +1,10 @@
++from app.api.pagination import clamp_page_size
++
++
++def test_clamp_page_size_defaults():
++    assert clamp_page_size(None) == 20
++
++
++def test_clamp_page_size_bounds():
++    assert clamp_page_size(0) == 1
++    assert clamp_page_size(500) == 100

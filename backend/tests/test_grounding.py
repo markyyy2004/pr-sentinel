@@ -8,6 +8,7 @@ from app.services.grounding import (
     ground_findings,
     merge_static_and_llm,
     rank_and_cap,
+    title_similarity,
 )
 
 DIFF = """\
@@ -71,6 +72,33 @@ def test_low_confidence_duplicate_does_not_shadow_confident_one() -> None:
         [f(10, severity=Severity.HIGH, confidence=0.3), f(11, confidence=0.9)], window=2
     )
     assert [x.line_start for x in out] == [11]
+
+
+def test_distinct_adjacent_bugs_are_both_kept() -> None:
+    off_by_one = f(34, title="Off-by-one: page=1 skips the first page", confidence=0.93)
+    floor_div = f(36, title="total_pages drops the last partial page", confidence=0.85)
+    out = dedupe_llm_findings([off_by_one, floor_div], window=2)
+    assert sorted(x.line_start for x in out) == [34, 36]
+
+
+def test_similarly_worded_nearby_duplicate_is_merged() -> None:
+    sure = f(10, title="Possible None dereference of user", confidence=0.9)
+    echo = f(12, title="None dereference: user may be missing", confidence=0.7)
+    assert title_similarity(sure.title, echo.title) >= 0.35
+    assert dedupe_llm_findings([echo, sure], window=2) == [sure]
+
+
+def test_overlapping_ranges_merge_even_with_different_wording() -> None:
+    a = f(10, 12, title="SQL built with an f-string", confidence=0.9)
+    b = f(12, title="Untrusted email reaches the query", confidence=0.8)
+    assert title_similarity(a.title, b.title) < 0.35
+    assert dedupe_llm_findings([a, b], window=2) == [a]
+
+
+def test_title_similarity_ignores_case_stopwords_and_numbers() -> None:
+    assert title_similarity("Finding at 10", "finding AT 12") == 1.0
+    assert title_similarity("Off-by-one in paginate", "Missing auth check") == 0.0
+    assert title_similarity("", "anything") == 0.0
 
 
 def test_static_and_llm_merge_into_hybrid() -> None:

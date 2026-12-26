@@ -2,7 +2,8 @@
 
 1. Drop findings that point outside the PR diff's valid new-file lines.
 2. Deduplicate LLM findings against static findings on the same file within
-   ``±window`` lines, merging them into ``source=hybrid``.
+   ``±window`` lines, merging them into ``source=hybrid``. LLM-vs-LLM duplicates must
+   also overlap or have similar titles, so distinct adjacent bugs are both kept.
 3. Drop findings below ``min_confidence``, then keep the top ``max_findings``
    ordered by severity, then confidence.
 
@@ -13,6 +14,7 @@ into a review verdict.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 
 from pydantic import BaseModel, ConfigDict
@@ -58,15 +60,54 @@ def _near(a: Finding, b: Finding, window: int) -> bool:
     )
 
 
+TITLE_SIMILARITY_THRESHOLD = 0.35
+_TITLE_STOPWORDS = frozenset(
+    "a an and are as at be by can could for from has in is it its may might of on or "
+    "should the this to when where which while will with".split()
+)
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+def _title_tokens(title: str) -> frozenset[str]:
+    """Normalised content words of a title (lower-case, no stopwords or bare numbers)."""
+    return frozenset(
+        t for t in _WORD.findall(title.lower()) if t not in _TITLE_STOPWORDS and not t.isdigit()
+    )
+
+
+def title_similarity(a: str, b: str) -> float:
+    """Token Jaccard similarity of two finding titles (0.0 when either has no words)."""
+    ta, tb = _title_tokens(a), _title_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def _overlapping(a: Finding, b: Finding) -> bool:
+    return a.file_path == b.file_path and a.line_start <= b.line_end and b.line_start <= a.line_end
+
+
+def _is_llm_duplicate(a: Finding, b: Finding, window: int) -> bool:
+    """Same category, within ``window`` lines, and either overlapping or similarly titled.
+
+    Proximity alone is not enough: two distinct bugs on adjacent lines must both survive.
+    """
+    return (
+        a.category == b.category
+        and _near(a, b, window)
+        and (_overlapping(a, b) or title_similarity(a.title, b.title) >= TITLE_SIMILARITY_THRESHOLD)
+    )
+
+
 def dedupe_llm_findings(findings: Iterable[Finding], window: int) -> list[Finding]:
-    """Collapse LLM findings of the same category on nearby lines.
+    """Collapse duplicate LLM findings (see ``_is_llm_duplicate``).
 
     The most *confident* one wins, so an unsure duplicate can't shadow a sure one
     and then be discarded by the confidence floor.
     """
     kept: list[Finding] = []
     for f in sorted(findings, key=lambda f: (-f.confidence, SEVERITY_RANK[f.severity])):
-        if any(k.category == f.category and _near(k, f, window) for k in kept):
+        if any(_is_llm_duplicate(k, f, window) for k in kept):
             continue
         kept.append(f)
     return kept
@@ -217,8 +258,7 @@ def compute_verdict(findings: Iterable[Finding]) -> Verdict:
     if not findings:
         return Verdict.APPROVE
     if any(
-        f.severity in _BLOCKING_SEVERITIES and f.category in _BLOCKING_CATEGORIES
-        for f in findings
+        f.severity in _BLOCKING_SEVERITIES and f.category in _BLOCKING_CATEGORIES for f in findings
     ):
         return Verdict.REQUEST_CHANGES
     return Verdict.COMMENT
