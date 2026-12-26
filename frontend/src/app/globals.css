@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@theme {
+  /* Surfaces */
+  --color-canvas: #0a0c10;
+  --color-surface: #0f1218;
+  --color-raised: #151a22;
+  --color-overlay: #1b212b;
+  --color-line: #232a35;
+  --color-line-strong: #313a48;
+
+  /* Text */
+  --color-fg: #e6e9ef;
+  --color-fg-soft: #b4bccb;
+  --color-muted: #7d8696;
+  --color-faint: #565e6c;
+
+  /* Accent */
+  --color-accent: #6e8bff;
+  --color-accent-soft: #6e8bff26;
+
+  /* Diff */
+  --color-add-bg: #2ea04317;
+  --color-add-gutter: #2ea04330;
+  --color-add-fg: #56d364;
+  --color-del-bg: #f8514917;
+  --color-del-gutter: #f8514930;
+  --color-del-fg: #ff7b72;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--color-canvas);
+  color: var(--color-fg);
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+::selection {
+  background: #6e8bff55;
+}
+
+/* Thin, quiet scrollbars to match the dev-tool aesthetic. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+@keyframes finding-flash {
+  0% {
+    box-shadow: 0 0 0 2px var(--color-accent);
+  }
+  100% {
+    box-shadow: 0 0 0 2px transparent;
+  }
+}
+
+.flash {
+  animation: finding-flash 1.6s ease-out;
+}
+
+@keyframes indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.progress-indeterminate {
+  animation: indeterminate 1.4s ease-in-out infinite;
+}

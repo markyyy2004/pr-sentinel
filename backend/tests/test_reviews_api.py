@@ -259,6 +259,12 @@ async def test_cors_allows_frontend_origin(api):
     assert resp.headers["access-control-allow-origin"] == "http://localhost:3000"
 
 
+@pytest.mark.parametrize("origin", ["http://localhost:3000", "http://127.0.0.1:3000"])
+async def test_cors_allows_both_loopback_frontend_origins(api, origin):
+    resp = await api.get("/api/reviews", headers={"Origin": origin})
+    assert resp.headers["access-control-allow-origin"] == origin
+
+
 async def test_cors_rejects_other_origin(api):
     resp = await api.get("/api/reviews", headers={"Origin": "http://evil.example"})
     assert "access-control-allow-origin" not in resp.headers

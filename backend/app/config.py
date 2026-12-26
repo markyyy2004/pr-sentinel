@@ -28,7 +28,10 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite+aiosqlite:///./pr_sentinel.db"
 
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    # The Next.js dashboard (frontend/) on its dev/prod port, by either loopback name.
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
+    )
 
     # Grounding / filtering rules (see CLAUDE.md)
     max_findings_per_pr: int = Field(default=8, ge=1)
